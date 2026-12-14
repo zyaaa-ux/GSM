@@ -1,756 +1,1435 @@
-"""Text baseline and Global State Model (GSM).
+"""Standalone GSM U with mHC, Kimi K3.1 Stable LatentMoE and native Engram.
 
-The GSM encoder aggregates history through shared sparse selections. Decoder
-layers read one uncompressed, bounded shared state using query/output projections.
-Refinement and memory fusion use FP32; learned projections use BF16 weights.
+GSM uses grouped Encoder archives and one shared Decoder window, without
+the latent refinement stage.
 
-Integration
------------
-Save this module as ``text_model.py`` inside the existing model package. Import
-``TextBaseline`` and ``GSM`` from this module. GSM is resolved lazily so that the
-external multimodal adapter can import TextBaseline without a circular import.
+Model entry points
+    GSMConfig describes the architecture independently of the training recipe.
+    GroupedGSM.forward consumes packed token IDs or precomputed embeddings.
+    Use unshifted labels with -100 for unsupervised tokens. The model shifts
+    labels once and normalizes CE by supervised tokens and KL by valid inputs.
+    optimizer_groups exposes the Engram table LR multiplier. The optimizer
+    and its schedule are supplied by the caller.
 
-This file merges the supplied implementations, not their external dependencies.
-The package must also provide reference, math_ops, state, losses,
-attention_autograd, forward_metadata, and multimodal. Optional execution paths
-require inference_ops, tensorcore_head, fused_hc, fused_hc_backward,
-compact_attention, and segmented_gather. Update callers and any backend checks
-in companion modules to use the anonymous execution-backend name ``fused``.
+MoE training
+    Configure n_routed_experts and n_activated_experts to enable Stable
+    LatentMoE. ffn_dim is the width of one expert (None uses the K3.1 ratio).
+    Call begin_moe_step() before the accumulation loop and finish_moe_step()
+    after backward and optimizer.step(). Only the next step uses the pooled
+    quantile bias. Inference uses the stored bias and needs no statistics.
+    Move the model with to(device=...). GSMConfig.dtype controls the expert
+    dtype, while the router and its persistent QB bias use FP32.
 
-The reference backend, parameter names, tensor operations, topology schedules,
-and deterministic initialization seeds are preserved. Native kernels and model
-construction still require the accompanying package and a compatible runtime.
+Attention and state
+    Each Encoder layer has raw window KV. The configured Encoder owners
+    complete compressed KV groups and select one TopK per query, shared by
+    their consumers. One projection of the folded Encoder output supplies
+    the window KV for every Decoder layer. Each layer computes its own Q,
+    attention, grouped O, mHC and FFN. Rotary-Free Value reads the
+    unrotated Key prefix in PV.
+    Cache storage retains full Key width. The incremental entry points are
+    in gsm_engram_inference.py.
+
+Indexer supervision
+    Default pretraining uses one pass with indexer_feedback=False, including QA.
+    The separate from-scratch FD ablation enables feedback from the first
+    update on valid adjacent tokens within each document, using shared
+    Decoder KV within each pass. It does not load pretrained weights.
+    For mid-training enable indexer_feedback, load_pretrained_for_feedback
+    and build the optimizer over the whole model. The default FD source is
+    token t-1's folded input to the last Decoder block's attention RMSNorm.
+    The guide stops there at any depth. By default the guide pass retains
+    its gradient graph and uses a separate, non-affine RMSNorm for feedback.
+    Only the prediction pass projects to the vocabulary and trains with CE.
+
+    Each Encoder Indexer owner adds an independent zero-up projection of
+    the shared normalized guide to its query before RoPE. Only the Indexer
+    KL trains these projections. Its teacher and the ordinary Indexer inputs
+    are detached, but the guide is differentiable. The owner supplies the
+    teacher unless indexer_group_supervision averages KL over its group.
+
+The model implements algorithmic optimizations with PyTorch fallbacks.
+Kernel replacement points are annotated in place. NumPy reproduces Engram
+hash seeds and the fast tokenizer is needed only to build a token map.
 """
-from dataclasses import dataclass
-import copy
-import hashlib
-import math
+
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from hashlib import sha256
+from math import ceil, floor, isfinite, isqrt, log, pi
+from pathlib import Path
+
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
-from .reference import build_text, deterministic_init, load_official
-from .math_ops import hc_split, hc_pre, hc_post
-from .state import Positions, Bank, Selection, RequestState, text_positions, causal, window_indices
-from .losses import compressed_teacher, indexer_kl_sum
-from .attention_autograd import released_attention_emulation
+from torch.utils.checkpoint import checkpoint
 
-def norm(x, module):
-    if hasattr(module, 'gsm_norm'):
-        return module.gsm_norm(x)
-    y = x.float()
-    return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + module.eps) * module.weight).to(x.dtype)
 
-def linear(x, module):
-    if hasattr(module, 'gsm_linear'):
-        return module.gsm_linear(x)
-    return F.linear(x, module.weight)
+@dataclass(frozen=True)
+class GSMConfig:
+    """Sizes, owner schedules and supervision settings for one model.
 
-def rotate(x, freqs, inverse=False):
-    rd = freqs.shape[-1] * 2
-    z = torch.view_as_complex(x[..., -rd:].float().reshape(*x.shape[:-1], rd // 2, 2))
-    f = freqs.conj() if inverse else freqs
-    if x.ndim == 4:
-        f = f.unsqueeze(-2)
-    z = torch.view_as_real(z * f).flatten(-2).to(x.dtype)
-    return torch.cat((x[..., :-rd], z), -1)
+    Layer IDs are zero-based across Encoder and Decoder. RoPE widths count
+    real channels, with two channels per retained rotation pair.
+    """
 
-def quantize_cache(x, kind, enabled):
-    if not enabled or x.numel() == 0:
-        return x
-    o = load_official()
-    with torch.no_grad():
-        y = x.detach().contiguous().clone()
-        if kind == 'swa':
-            o.act_quant(y, 32, 'ue8m0', torch.float8_e8m0fnu, True)
-        elif kind == 'main':
-            o.fp4_act_quant(y, 16, True, scale_dtype=torch.float8_e4m3fn)
-        elif kind == 'index':
-            o.fp4_act_quant(y, 32, True)
-        else:
-            raise ValueError(kind)
-    # explicit QAT surrogate, not finite-difference claim
-    return x + (y - x).detach()
+    vocab_size: int
+    dim: int
+    encoder_layers: int
+    decoder_layers: int
+    encoder_kv_layers: tuple[int, ...]
+    ffn_dim: int | None
+    n_heads: int
+    head_dim: int
+    rope_head_dim: int
+    q_lora_rank: int
+    o_groups: int
+    o_lora_rank: int
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    window_size: int
+    max_seq_len: int
+    engram_layers: tuple[int, ...]
+    decoder_window_size: int | None = None
+    compress_ratio: int = 2
+    rope_theta: float = 10_000.0
+    compress_rope_theta: float = 160_000.0
+    original_seq_len: int = 0
+    rope_factor: float = 1.0
+    beta_fast: float = 32.0
+    beta_slow: float = 1.0
+    norm_eps: float = 1e-20
+    hc_mult: int = 4
+    hc_sinkhorn_iters: int = 20
+    hc_eps: float = 1e-6
+    swiglu_limit: float = 10.0
+    engram_bucket_start: int | None = None
+    engram_head_dim: int | None = None
+    engram_pad_id: int | None = None
+    engram_max_ngram_size: int = 4
+    engram_n_heads: int = 8
+    engram_num_embeddings: tuple[int, ...] | None = None
+    engram_compressed_vocab_size: int | None = None
+    engram_lr_multiplier: float = 4.0
+    indexer_feedback: bool = False
+    indexer_feedback_rank: int | None = None
+    indexer_feedback_backprop: bool = True
+    indexer_loss_weight: float = 1.0
+    init_std: float = 0.02
+    hc_scale_init: float = 0.01
+    dtype: str = "bf16"
+    seed: int = 42
+    query_tile: int = 64
+    index_key_tile: int = 1024
+    ce_chunk_size: int = 1024
+    checkpoint_layers: tuple[int, ...] = ()
+    replay_index_selection: bool = True
+    indexer_group_supervision: bool = False
+    main_rope_dim: int | None = None
+    n_routed_experts: int = 0
+    n_activated_experts: int = 0
+    n_shared_experts: int = 1
+    moe_latent_dim: int | None = None
+    moe_rms_eps: float = 1e-5
+    moe_qb_bins: int = 1000
+    # The 28FD experiment used the final block's pre-attention input.
+    # Its position follows decoder depth. Explicit last_block_output gives LastFD.
+    indexer_feedback_source: str = "last_block_input"
 
-def selected_probabilities(q, values, valid, sink):
-    """Original FP32 probability calculation, without the unused value product."""
-    logits = torch.einsum('bshd,bskd->bshk', q.float(), values.float()) * q.shape[-1] ** (-0.5)
-    logits = logits.masked_fill(~valid[:, :, None, :], -torch.inf)
-    p = torch.cat((logits, sink.view(1, 1, -1, 1).expand(*q.shape[:3], 1)), -1).softmax(-1)[..., :values.shape[2]]
-    return p
+    @classmethod
+    def from_dict(cls, values):
+        """Load GSM settings, accepting the equivalent DSv4.1-Flash Engram names."""
+        options = dict(values)
+        for removed in ("indexer_lm_feedback", "indexer_lm_keep_kl"):
+            if options.pop(removed, False) is not False:
+                raise ValueError(f"{removed} is unsupported in this standalone model")
+        options.pop("reuse_indexer_logz", None)
+        if options.get("n_routed_experts", 0):
+            options.setdefault("ffn_dim", None)
+        for official, local in (("engram_layer_ids", "engram_layers"),
+                                ("engram_vocab_size", "engram_bucket_start"),
+                                ("engram_pad_token_id", "engram_pad_id")):
+            if official in options:
+                value = options.pop(official)
+                if local == "engram_layers":
+                    value = tuple(value)
+                    if local in options:
+                        options[local] = tuple(options[local])
+                if local in options and options[local] != value:
+                    raise ValueError(f"Conflicting Engram fields {official} and {local}")
+                options[local] = value
+        return cls(**options)
 
-def selected_math(q, values, valid, sink):
-    p = selected_probabilities(q, values, valid, sink)
-    return (torch.einsum('bshk,bskd->bshd', p, values.float()).to(q.dtype), p)
+    def __post_init__(self):
+        for name in ("encoder_kv_layers", "engram_layers", "checkpoint_layers"):
+            values = tuple(getattr(self, name))
+            if any(type(i) is not int or i < 0 for i in values) or values != tuple(sorted(set(values))):
+                raise ValueError(f"{name} must contain sorted, unique, zero-based layer IDs")
+            object.__setattr__(self, name, values)
+        if self.indexer_feedback_rank is None:
+            object.__setattr__(self, "indexer_feedback_rank", self.q_lora_rank)
+        if self.main_rope_dim is None:
+            object.__setattr__(self, "main_rope_dim", self.rope_head_dim)
+        for name in ("indexer_feedback", "indexer_feedback_backprop", "indexer_group_supervision"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if self.indexer_feedback_source not in ("last_block_input", "last_block_output"):
+            raise ValueError("indexer_feedback_source must be last_block_input or last_block_output")
+        if type(self.n_routed_experts) is not int or type(self.n_activated_experts) is not int:
+            raise ValueError("Expert counts must be integers")
+        if self.n_routed_experts:
+            if not 0 < self.n_activated_experts < self.n_routed_experts:
+                raise ValueError("Stable LatentMoE needs at least one selected and one unselected expert")
+            if self.moe_latent_dim is None:
+                object.__setattr__(self, "moe_latent_dim", self.dim // 2)
+            if self.ffn_dim is None:
+                object.__setattr__(self, "ffn_dim", round(self.dim * 3 / 7))
+            if (type(self.moe_latent_dim) is not int or not 0 < self.moe_latent_dim < self.dim
+                    or type(self.n_shared_experts) is not int or self.n_shared_experts < 1
+                    or type(self.moe_qb_bins) is not int or self.moe_qb_bins < 2
+                    or not isfinite(self.moe_rms_eps) or self.moe_rms_eps <= 0):
+                raise ValueError("Invalid LatentMoE width, shared expert count or Quantile Balancing settings")
+        elif self.n_activated_experts or self.moe_latent_dim is not None:
+            raise ValueError("Configure routed experts before enabling LatentMoE routing")
+        positive = (
+            self.vocab_size, self.dim, self.encoder_layers, self.decoder_layers,
+            self.ffn_dim, self.n_heads, self.head_dim,
+            self.rope_head_dim, self.q_lora_rank, self.o_groups, self.o_lora_rank,
+            self.index_n_heads, self.index_head_dim, self.index_topk,
+            self.window_size, self.max_seq_len, self.hc_mult, self.hc_sinkhorn_iters,
+            self.indexer_feedback_rank, self.query_tile,
+            self.index_key_tile, self.ce_chunk_size,
+        )
+        scalars = (self.norm_eps, self.hc_eps, self.swiglu_limit, self.rope_theta,
+                   self.compress_rope_theta, self.init_std, self.engram_lr_multiplier)
+        if any(type(n) is not int or n < 1 for n in positive) or any(not isfinite(x) or x <= 0 for x in scalars):
+            raise ValueError("Model sizes, tiles, epsilons and SwiGLU limit must be positive")
+        if self.decoder_window_size is not None and (type(self.decoder_window_size) is not int or self.decoder_window_size < 1):
+            raise ValueError("decoder_window_size must be a positive integer")
+        if self.n_heads % self.o_groups:
+            raise ValueError("Output heads must form complete groups")
+        if type(self.compress_ratio) is not int or self.compress_ratio < 2:
+            raise ValueError("compress_ratio must be an integer of at least two")
+        if self.rope_head_dim % 2 or self.rope_head_dim > self.index_head_dim:
+            raise ValueError("Use an even RoPE suffix that fits the Indexer")
+        if (type(self.main_rope_dim) is not int or self.main_rope_dim % 2
+                or not 0 < self.main_rope_dim <= self.rope_head_dim or self.main_rope_dim >= self.head_dim):
+            raise ValueError("Main RoPE requires an even suffix and a nonempty Rotary-Free Value prefix")
+        if type(self.original_seq_len) is not int or self.original_seq_len < 0:
+            raise ValueError("original_seq_len must be a nonnegative integer")
+        if not isfinite(self.rope_factor) or self.rope_factor < 1 or (self.rope_factor != 1 and (
+            not self.original_seq_len or self.compress_rope_theta <= 1
+            or not isfinite(self.beta_fast) or not isfinite(self.beta_slow) or not self.beta_fast > self.beta_slow > 0
+        )):
+            raise ValueError("Scaled RoPE needs a positive original context and valid YaRN settings")
+        if any(i >= self.encoder_layers for i in self.encoder_kv_layers):
+            raise ValueError("Compressed banks belong to Encoder layers")
+        if any(i >= self.total_layers for i in self.engram_layers):
+            raise ValueError("Engram layer is outside the backbone")
+        if self.checkpoint_layers and self.checkpoint_layers[-1] >= self.total_layers:
+            raise ValueError("Activation checkpoint layer is outside the backbone")
+        if self.engram_layers and (type(self.engram_bucket_start) is not int or self.engram_bucket_start < 2
+                or type(self.engram_head_dim) is not int or self.engram_head_dim < 1
+                or type(self.engram_pad_id) is not int or not 0 <= self.engram_pad_id < self.vocab_size
+                or type(self.engram_n_heads) is not int or self.engram_n_heads < 1
+                or type(self.engram_max_ngram_size) is not int or self.engram_max_ngram_size < 2):
+            raise ValueError("Configure Engram's bucket start, hash heads, head width, pad ID and maximum n-gram size")
+        if self.engram_num_embeddings is not None:
+            rows = tuple(self.engram_num_embeddings)
+            if len(rows) != len(self.engram_layers) or any(type(n) is not int or n < 1 for n in rows):
+                raise ValueError("Specify one positive unpadded Engram table size per insertion layer")
+            object.__setattr__(self, "engram_num_embeddings", rows)
+        size = self.engram_compressed_vocab_size
+        if self.engram_layers and size is not None and (type(size) is not int or not 1 <= size <= self.vocab_size):
+            raise ValueError("Invalid expected size of the compressed Engram vocabulary")
+        if not isfinite(self.hc_scale_init) or not isfinite(self.indexer_loss_weight) or self.indexer_loss_weight < 0:
+            raise ValueError("mHC scale must be finite and Indexer loss weight finite and nonnegative")
+        if self.dtype not in ("bf16", "fp32"):
+            raise ValueError("dtype must be 'bf16' or 'fp32'")
 
-class NativeSelected(torch.autograd.Function):
+    @property
+    def total_layers(self):
+        return self.encoder_layers + self.decoder_layers
 
-    @staticmethod
-    def forward(ctx, q, values, valid, sink):
-        b, s, h, d = q.shape
-        k = values.shape[2]
-        ids = torch.arange(k, device=q.device, dtype=torch.int32).view(1, 1, -1).expand(b * s, 1, -1).clone()
-        ids.masked_fill_(~valid.reshape(b * s, 1, k), -1)
-        out = load_official().sparse_attn(q.reshape(b * s, 1, h, d), values.reshape(b * s, k, d), sink, ids, d ** (-0.5)).reshape(b, s, h, d)
-        ctx.save_for_backward(q, values, valid, sink)
-        return out
+    @property
+    def value_head_dim(self):
+        return self.head_dim - self.main_rope_dim
 
-    @staticmethod
-    def backward(ctx, grad):
-        q, v, valid, sink = ctx.saved_tensors
-        with torch.enable_grad():
-            qq = q.detach().float().requires_grad_()
-            vv = v.detach().float().requires_grad_()
-            ss = sink.detach().requires_grad_()
-            out = released_attention_emulation(qq, vv, valid, ss)
-            grads = torch.autograd.grad(out, (qq, vv, ss), grad.float())
-        return (grads[0].to(q.dtype), grads[1].to(v.dtype), None, grads[2])
+    @property
+    def memory_window(self):
+        return self.window_size + self.index_topk if self.decoder_window_size is None else self.decoder_window_size
 
-class NativeHC(torch.autograd.Function):
+    @property
+    def storage_dtype(self):
+        return torch.bfloat16 if self.dtype == "bf16" else torch.float32
 
-    @staticmethod
-    def forward(ctx, mix, scale, base, mult, iters, eps):
-        ctx.save_for_backward(mix, scale, base)
-        ctx.args = (mult, iters, eps)
-        return load_official().hc_split_sinkhorn(mix, scale, base, mult, iters, eps)
 
-    @staticmethod
-    def backward(ctx, gpre, gpost, gcomb):
-        mix, scale, base = ctx.saved_tensors
-        with torch.enable_grad():
-            inputs = tuple((x.detach().requires_grad_() for x in (mix, scale, base)))
-            outputs = hc_split(*inputs, *ctx.args)
-            grads = torch.autograd.grad(outputs, inputs, (gpre, gpost, gcomb))
-        return (*grads, None, None, None)
+@dataclass(frozen=True)
+class _Positions:
+    source: Tensor
+    rope: Tensor
+    document: Tensor
+    valid: Tensor
 
-def gather(bank, slots):
-    if bank.value.shape[1] == 0:
-        return bank.value.new_zeros((*slots.shape, bank.value.shape[-1]))
-    b = torch.arange(slots.shape[0], device=slots.device)[:, None, None]
-    return bank.value[b, slots.clamp_min(0)].masked_fill((slots < 0)[..., None], 0)
+
+@dataclass(frozen=True)
+class _FeedbackRows:
+    rows: Tensor
+    hidden: Tensor
+
+
+@dataclass(frozen=True)
+class _Bank:
+    value: Tensor  # Full shared Key. PV reads only its unrotated prefix.
+    source: Tensor
+    complete: Tensor
+    document: Tensor
+    valid: Tensor
+    index_key: Tensor | None = None
+
+    def fields(self):
+        return self.value, self.source, self.complete, self.document, self.valid, self.index_key
+
+
+class _CacheBank:
+    """A mirrored raw-window ring or an amortized-growth completed archive.
+
+    Mirroring gives one ordered view after wraparound. The archive grows in
+    chunks and is shared by all queries that read the same Encoder owner.
+    """
+
+    def __init__(self, window=0):
+        self.window = window
+        self.count = 0
+        self.capacity = 0
+        self.storage = None
+
+    def append(self, bank):
+        cols = bank.fields()
+        size = bank.value.shape[1]
+        if not size and self.storage is None:
+            return bank
+        if self.window:
+            width = self.window
+            if self.storage is None:
+                self.storage = tuple(t.new_empty((1, 2 * width, *t.shape[2:])) if t is not None else None for t in cols)
+            length = min(size, width)
+            start = (self.count + size - length) % width
+            split = min(length, width - start)
+            for store, val in zip(self.storage, cols, strict=True):
+                if store is None or not length:
+                    continue
+                piece = val[:, -length:]
+                for offset in (0, width):
+                    store[:, offset + start:offset + start + split].copy_(piece[:, :split])
+                    store[:, offset:offset + length - split].copy_(piece[:, split:])
+            self.count += size
+            keep = min(self.count, width)
+            begin = (self.count - keep) % width
+            return _Bank(*(x[:, begin:begin + keep] if x is not None else None for x in self.storage))
+        if self.count + size > self.capacity:
+            self.capacity = max(16, self.count + size, 2 * self.capacity)
+            storage = tuple(x.new_empty((1, self.capacity, *x.shape[2:])) if x is not None else None for x in cols)
+            if self.storage is not None:
+                for new, old in zip(storage, self.storage, strict=True):
+                    if new is not None:
+                        new[:, :self.count].copy_(old[:, :self.count])
+            self.storage = storage
+        for saved, new in zip(self.storage, cols, strict=True):
+            if saved is not None:
+                saved[:, self.count:self.count + size].copy_(new)
+        self.count += size
+        return _Bank(*(x[:, :self.count] if x is not None else None for x in self.storage))
+
 
 @dataclass
-class Result:
-    logits: torch.Tensor
-    hidden: torch.Tensor
-    auxiliary_sum: torch.Tensor
-    state: RequestState | None
-    routing_counts: dict
-    trace: dict
+class GSMCache:
+    """Mutable, single-request inference state. The companion owns its lifetime.
 
-class TextBaseline(nn.Module):
+    Each Encoder layer has a raw ring. All Decoder layers read one ring.
+    Encoder owners keep archives and incomplete compression groups, and
+    Engram keeps a short text tail. A failed forward invalidates the cache.
+    """
 
-    def __init__(self, config, device='cuda', quantized_cache=True, native_attention=True, activation_checkpointing=False, gather_backend='reference', execution_backend='reference', attention_backward_precision='tf32x3', logits_backend='fp32'):
+    model_identity: int
+    indexer_feedback: bool
+    encoder_windows: dict[int, _CacheBank]
+    decoder_window: _CacheBank
+    length: int = 0
+    archives: dict = field(default_factory=dict)
+    pending_groups: dict = field(default_factory=dict)
+    engram_tail: tuple[Tensor, Tensor] | None = None
+    previous_hidden: Tensor | None = None  # Raw folded feedback source, before shared RMSNorm.
+    last_document: Tensor | None = None
+    last_rope: Tensor | None = None
+    usable: bool = True
+    inference_mode: bool = False
+
+
+@dataclass
+class GSMOutput:
+    logits: Tensor | None
+    hidden: Tensor
+    indexer_loss: Tensor
+    loss: Tensor | None = None
+    nll: Tensor | None = None
+    cache: GSMCache | None = None
+
+
+def build_engram_token_map(tokenizer_dir, vocab_size=None, *, expected_sha256=None):
+    """Build the pinned DSv4.1-Flash map from a local Rust tokenizer.
+
+    By default use the tokenizer's vocabulary size. Model IDs reserved beyond
+    its vocabulary are represented by -1 in the returned tensor.
+    """
+    from tokenizers import Regex, normalizers
+    from transformers import AutoTokenizer
+
+    frontend = AutoTokenizer.from_pretrained(Path(tokenizer_dir), use_fast=True, local_files_only=True)
+    if not frontend.is_fast:
+        raise ValueError("Engram needs the fast tokenizer used in the original experiment")
+    # AutoTokenizer can adjust its Rust backend after loading tokenizer.json.
+    # The experiment hashes this effective backend instead of the raw file.
+    tokenizer = frontend.backend_tokenizer
+    if expected_sha256 and sha256(tokenizer.to_str().encode()).hexdigest() != expected_sha256:
+        raise ValueError("Tokenizer backend differs from the frozen experiment")
+    sentinel = "\ue000"
+    normalize = normalizers.Sequence([
+        normalizers.NFKC(), normalizers.NFD(), normalizers.StripAccents(),
+        normalizers.Lowercase(), normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+        normalizers.Replace(Regex(r"^ $"), sentinel), normalizers.Strip(),
+        normalizers.Replace(sentinel, " "),
+    ])
+    size = len(frontend)
+    if vocab_size is None:
+        vocab_size = size
+    if type(vocab_size) is not int or vocab_size < size:
+        raise ValueError("Model vocabulary size must be an integer at least as large as the tokenizer")
+    keys, mapping = {}, []
+    for token_id in range(size):
+        text = tokenizer.decode([token_id], skip_special_tokens=False)
+        key = tokenizer.id_to_token(token_id) if "\ufffd" in text else normalize.normalize_str(text) or text
+        mapping.append(keys.setdefault(key, len(keys)))
+    return torch.tensor(mapping + [-1] * (vocab_size - size), dtype=torch.long)
+
+
+def _engram_layout(layers, bucket_start, compressed_vocab_size, max_ngram_size, n_heads):
+    import numpy as np
+
+    used, mods, multipliers = set(), [], []
+    bound = max(1, ((2**63 - 1) // compressed_vocab_size) // 2)
+    for layer in layers:
+        row = []
+        for _ in range(max_ngram_size - 1):
+            candidate = bucket_start
+            for _ in range(n_heads):
+                while candidate in used or any(candidate % p == 0 for p in range(2, isqrt(candidate) + 1)):
+                    candidate += 1
+                used.add(candidate)
+                row.append(candidate)
+                candidate += 1
+        mods.append(row)
+        rng = np.random.default_rng(10007 * layer)
+        multipliers.append((2 * rng.integers(0, bound, max_ngram_size, dtype=np.int64) + 1).tolist())
+    return torch.tensor(mods, dtype=torch.long), torch.tensor(multipliers, dtype=torch.long)
+
+
+class _EngramLayer(nn.Module):
+    def __init__(self, cfg, rows, layer_id):
         super().__init__()
-        self.config = copy.deepcopy(config)
-        from .forward_metadata import ReferenceMetadata
-        self.metadata = ReferenceMetadata()
-        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-            raise RuntimeError('Construct full reference replicas before joining DP: the pinned inference constructor interprets the default process group as TP')
-        if config['dtype'] != 'bf16' or config.get('expert_dtype') is not None:
-            raise ValueError('This training reference requires explicit BF16 stored-weight profile')
-        self.weights = deterministic_init(build_text(config, device))
-        self.quantized_cache = quantized_cache
-        self.native_attention = native_attention
-        self.activation_checkpointing = activation_checkpointing
-        if gather_backend not in ('reference', 'segmented'):
-            raise ValueError('Unknown bank gather backend')
-        self.gather_backend = gather_backend
-        if execution_backend not in ('reference', 'fused'):
-            raise ValueError('Unknown execution backend')
-        if execution_backend == 'fused' and (not native_attention):
-            raise ValueError('Fused execution requires native BF16')
-        if attention_backward_precision not in ('tf32x3', 'bf16x2'):
-            raise ValueError('Unknown attention backward precision')
-        if attention_backward_precision != 'tf32x3' and execution_backend != 'fused':
-            raise ValueError('BF16x2 attention backward requires fused execution')
-        if logits_backend not in ('fp32', 'tensorcore_bf16x3'):
-            raise ValueError('Unknown logits backend')
-        if logits_backend != 'fp32' and (execution_backend != 'fused' or not native_attention):
-            raise ValueError('Tensor-core logits require fused native BF16')
-        self.logits_backend = logits_backend
-        self.attention_backward_precision = attention_backward_precision
-        self.execution_backend = execution_backend
-        self.aux_policy = 'selected_support_kl_full_reindex_only_v1'
-        # Delete every inference-state buffer. Only immutable rotary tables remain.
-        for module in self.weights.modules():
-            for name in list(module._buffers):
-                if name.endswith('_cache') or name in ('kv_state', 'score_state'):
-                    delattr(module, name)
-        for layer in self.weights.layers:
-            layer.ffn.gate.bias.requires_grad_(False)
-            if layer.ffn.gate.bias_vl is not None:
-                layer.ffn.gate.bias_vl.requires_grad_(False)
+        gen = torch.Generator().manual_seed(cfg.seed + 10007 * layer_id)
+        table = torch.empty(rows, cfg.engram_head_dim, dtype=cfg.storage_dtype)
+        nn.init.normal_(table, std=cfg.init_std, generator=gen)
+        self.embed = nn.Embedding(rows, cfg.engram_head_dim, _weight=table)
+        readout_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+        with torch.device("meta"):
+            self.wkv = nn.Linear(readout_dim, (cfg.hc_mult + 1) * cfg.dim, bias=False, dtype=cfg.storage_dtype)
+        weight = torch.empty(self.wkv.weight.shape, dtype=cfg.storage_dtype)
+        nn.init.normal_(weight, std=cfg.init_std, generator=gen)
+        self.wkv.weight = nn.Parameter(weight)
+        self.q_weight = nn.Parameter(torch.ones(cfg.hc_mult, cfg.dim, dtype=cfg.storage_dtype))
+        self.k_weight = nn.Parameter(torch.ones_like(self.q_weight))
+        self.eps = cfg.norm_eps
 
-    def project_logits(self, hidden):
-        if hasattr(self.weights.head, 'gsm_logits'):
-            if self.logits_backend != 'fp32':
-                raise ValueError('Tensor-core logits with FSDP are not supported')
-            return self.weights.head.gsm_logits(hidden)
-        if self.logits_backend == 'tensorcore_bf16x3':
-            from .tensorcore_head import logits
-            return logits(hidden, self.weights.head.weight)
-        return F.linear(hidden.float(), self.weights.head.weight.float())
+    def _readout(self, hidden, hash_ids):
+        # Native Engram readout formula from engram_readout.py, in PyTorch.
+        copies, dim = hidden.shape[-2:]
+        projected = self.wkv(self.embed(hash_ids).flatten(-2))
+        key, value = projected.split((copies * dim, dim), dim=-1)
+        key = key.float().unflatten(-1, (copies, dim))
+        h = hidden.float()
+        weight = self.q_weight.float() * self.k_weight.float()
+        rstd = torch.rsqrt(h.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
+        score = (h * weight * key).sum(-1) * rstd * dim**-0.5
+        gate = torch.sigmoid(torch.copysign(score.abs().clamp_min(1e-6).sqrt(), score))
+        return gate[..., None] * value.float().unsqueeze(-2)
 
-    def pre_hc(self, h, pre):
-        if self.execution_backend == 'fused':
-            from .fused_hc import hc_pre as fused
-            return fused(h, pre)
-        return hc_pre(h, pre)
+    def forward(self, hidden, hash_ids, active, rows=None):
+        if rows is None:
+            update = self._readout(hidden, hash_ids).masked_fill(~active[..., None, None], 0)
+            return (hidden.float() + update).to(hidden.dtype)
+        if not rows.numel():
+            return hidden
+        # Multimodal batches reuse this row list at every site. Only text rows
+        # enter the embedding and WKV GEMM. The dense text path avoids compaction.
+        flat = hidden.flatten(0, 1)
+        text_hidden = flat.index_select(0, rows)
+        update = self._readout(text_hidden, hash_ids.flatten(0, 1).index_select(0, rows))
+        updated = (text_hidden.float() + update).to(hidden.dtype)
+        return flat.index_copy(0, rows, updated).view_as(hidden)
 
-    def post_hc(self, out, h, post, comb):
-        if self.execution_backend == 'fused':
-            from .fused_hc import hc_post as fused
-            return fused(out, h, post, comb)
-        return hc_post(out, h, post, comb)
 
-    def split_hc(self, *args):
-        if self.execution_backend == 'fused':
-            from .fused_hc_backward import FusedHC
-            return FusedHC.apply(*args)
-        return (NativeHC.apply if self.native_attention else hc_split)(*args)
+class _Engram(nn.Module):
+    def __init__(self, cfg, token_map):
+        super().__init__()
+        if token_map is None:
+            raise ValueError("Build and pass the original tokenizer's Engram map or load it from a checkpoint")
+        mapping = torch.as_tensor(token_map, dtype=torch.long, device="cpu").contiguous().clone()
+        if (mapping.shape != (cfg.vocab_size,) or (mapping < -1).any()
+                or mapping[cfg.engram_pad_id] < 0):
+            raise ValueError("Engram map must cover model IDs and map the configured pad token")
+        ids = mapping[mapping >= 0].unique()
+        if not torch.equal(ids, torch.arange(ids.numel())):
+            raise ValueError("Compressed vocabulary IDs must be contiguous from zero")
+        if cfg.engram_compressed_vocab_size is not None and cfg.engram_compressed_vocab_size != ids.numel():
+            raise ValueError("Engram token map differs from the configured compressed vocabulary size")
+        self.max_ngram_size = cfg.engram_max_ngram_size
+        self.n_heads = cfg.engram_n_heads
+        moduli, multipliers = _engram_layout(cfg.engram_layers, cfg.engram_bucket_start, ids.numel(),
+                                            self.max_ngram_size, self.n_heads)
+        rows = tuple(moduli.sum(1).tolist())
+        if cfg.engram_num_embeddings is not None and cfg.engram_num_embeddings != rows:
+            raise ValueError("Engram table sizes do not match the unpadded rows derived from the hash buckets")
+        self.pad_code = int(mapping[cfg.engram_pad_id])
+        self.layer_index = {i: n for n, i in enumerate(cfg.engram_layers)}
+        self.register_buffer("token_map", mapping)
+        self.register_load_state_dict_pre_hook(self._verify_checkpoint_map)
+        self.register_buffer("moduli", moduli, persistent=False)
+        self.register_buffer("offsets", moduli.cumsum(1) - moduli, persistent=False)
+        self.register_buffer("multipliers", multipliers, persistent=False)
+        self.layers = nn.ModuleDict({
+            str(i): _EngramLayer(cfg, size, i)
+            for i, size in zip(cfg.engram_layers, rows, strict=True)
+        })
 
-    def attention_values(self, window, wi, bank=None, slots=None):
-        values = self.gather(window, wi)
-        valid = wi >= 0
-        if bank is not None:
-            values = torch.cat((values, self.gather(bank, slots)), 2)
-            valid = torch.cat((valid, slots >= 0), -1)
-        return (values, valid)
+    def _verify_checkpoint_map(self, module, state_dict, prefix, *_):
+        saved = state_dict.get(prefix + "token_map")
+        if saved is not None and not torch.equal(saved.to(self.token_map.device), self.token_map):
+            raise ValueError("Construct the model with the checkpoint's Engram token map before loading weights")
 
-    def attend_banks(self, q, window, wi, sink, bank=None, slots=None):
-        if self.execution_backend == 'fused':
-            from .compact_attention import compact_attention
-            value = window.value
-            indices = wi
-            if bank is not None:
-                # Preserve window/compressed support order and -1 sentinels.
-                indices = torch.cat((wi, torch.where(slots >= 0, slots + value.shape[1], -1)), -1)
-                value = torch.cat((value, bank.value), 1)
-            return compact_attention(q, value, indices, sink, precision=self.attention_backward_precision, batch_rows=getattr(self, 'attention_backward_batch_rows', 0), split_backward=getattr(self, 'attention_backward_split', False))
-        values, valid = self.attention_values(window, wi, bank, slots)
-        return NativeSelected.apply(q, values, valid, sink) if self.native_attention else selected_math(q, values, valid, sink)[0]
+    @torch.no_grad()
+    def hash(self, ids, pos, text, tail=None):
+        # Python/PyTorch fallback for the native XOR/prime address kernel. Hash
+        # once per call outside block recomputation and share across both passes.
+        safe_ids = ids.masked_fill(~(text & pos.valid), 0)
+        codes = self.token_map.index_select(0, safe_ids.flatten()).reshape_as(ids)
+        active = text & pos.valid & (codes >= 0)
+        codes = codes.masked_fill(~active, -1)
+        docs = pos.document
+        prefix = 0
+        if tail is not None:
+            prefix = tail[0].shape[1]
+            codes = torch.cat((tail[0], codes), dim=1)
+            docs = torch.cat((tail[1], docs), dim=1)
+        current = torch.arange(prefix, prefix + ids.shape[1], device=ids.device)
+        blocked = ~active
+        parts = []
+        for shift in range(self.max_ngram_size):
+            index = (current - shift).clamp_min(0)
+            prev = codes[:, index]
+            blocked = blocked | (current < shift) | (prev < 0) | (docs[:, index] != pos.document)
+            product = prev.masked_fill(blocked, self.pad_code)[..., None] * self.multipliers[:, shift]
+            if shift == 0:
+                running = product
+            else:
+                running = running ^ product
+                heads = slice((shift - 1) * self.n_heads, shift * self.n_heads)
+                parts.append(running[..., None] % self.moduli[:, heads])
+        keep = self.max_ngram_size - 1
+        tail = codes[:, -keep:].clone(), docs[:, -keep:].clone()
+        return torch.cat(parts, dim=-1) + self.offsets, active, tail
 
-    def gather(self, bank, slots):
-        if self.gather_backend == 'segmented':
-            from .segmented_gather import segmented_gather
-            return segmented_gather(bank.value, slots)
-        return gather(bank, slots)
 
-    def frequencies(self, a, pos):
-        if pos.rope.ndim != 2:
-            raise NotImplementedError('Multimodal rotary positions require the multimodal adapter')
-        return a.freqs_cis[pos.rope]
+def _linear(in_dim, out_dim, dtype, std, *, zero=False):
+    layer = nn.Linear(in_dim, out_dim, bias=False, dtype=dtype)
+    if zero:
+        nn.init.zeros_(layer.weight)
+    else:
+        nn.init.normal_(layer.weight, std=std)
+    return layer
 
-    def query(self, a, x, pos):
-        qr = norm(linear(x, a.wq_a), a.q_norm)
-        q = linear(qr, a.wq_b).unflatten(-1, (a.n_heads, a.head_dim))
-        return (qr, rotate(q, self.frequencies(a, pos)))
 
-    def output(self, a, out, pos):
-        out = rotate(out, self.frequencies(a, pos), True)
-        out = out.reshape(*out.shape[:2], a.n_groups, -1)
-        if hasattr(a.wo_a, 'gsm_grouped_linear'):
-            projected = a.wo_a.gsm_grouped_linear(out, a.n_groups, a.o_lora_rank)
-        else:
-            wa = a.wo_a.weight.reshape(a.n_groups, a.o_lora_rank, -1)
-            projected = torch.einsum('bsgd,grd->bsgr', out, wa).flatten(2)
-        return linear(projected, a.wo_b)
+def _norm(x, module):
+    # Python/PyTorch fallback for fused_rmsnorm and fused normalized projection.
+    z = x.float()
+    return (z * torch.rsqrt(z.square().mean(-1, keepdim=True) + module.eps) * module.weight.float()).to(x.dtype)
 
-    def compress(self, a, x, pos, state):
-        cp = a.compressor
-        ratio = a.compress_ratio
-        b, s, d = x.shape
-        vals = linear(x.float() if ratio > 1 else x, cp.wkv)
-        scores = linear(x.float(), cp.wgate) if ratio > 1 else None
-        allvalues = []
-        allanchors = []
-        allcomplete = []
-        allropes = []
-        alldocs = []
-        pending = []
-        for bi in range(b):
-            v = vals[bi]
-            sc = None if scores is None else scores[bi]
-            source = pos.source[bi]
-            rope = pos.rope[bi]
-            doc = pos.document[bi]
-            valid = pos.valid[bi]
-            previous = None if state is None else state.pending.get(a.layer_id)
-            if previous is not None and previous[bi] is not None:
-                pv, ps, pm = previous[bi]
-                v = torch.cat((pv, v))
-                sc = torch.cat((ps, sc))
-                source = torch.cat((pm.source[0], source))
-                rope = torch.cat((pm.rope[0], rope))
-                doc = torch.cat((pm.document[0], doc))
-                valid = torch.cat((pm.valid[0], valid))
-            vv = []
-            aa = []
-            cc = []
-            rr = []
-            dd = []
-            tail = None
-            used = valid.nonzero().flatten()
-            # Source docs must be unique contiguous segments within a request.
-            for segment in doc[used].unique_consecutive():
-                ix = used[doc[used] == segment]
-                n = len(ix) // ratio * ratio
-                grouped = ix[:n].reshape(-1, ratio)
-                if n:
-                    pooled = v[grouped].squeeze(1) if ratio == 1 else (v[grouped] * sc[grouped].softmax(1)).sum(1)
-                    vv.append(pooled)
-                    aa.append(source[grouped[:, 0]])
-                    cc.append(source[grouped[:, -1]])
-                    rr.append(rope[grouped[:, 0]])
-                    dd.append(doc[grouped[:, 0]])
-                remain = ix[n:]
-                if len(remain) and segment == doc[used[-1]]:
-                    pm = Positions(source[remain][None], rope[remain][None], doc[remain][None], valid[remain][None])
-                    tail = (v[remain], sc[remain], pm)
-            allvalues.append(torch.cat(vv) if vv else v[:0])
-            allanchors.append(torch.cat(aa) if aa else source[:0])
-            allcomplete.append(torch.cat(cc) if cc else source[:0])
-            allropes.append(torch.cat(rr) if rr else rope[:0])
-            alldocs.append(torch.cat(dd) if dd else doc[:0])
-            pending.append(tail)
-        maxn = max(map(len, allvalues))
-        pv = []
-        ps = []
-        pr = []
-        pd = []
-        pc = []
-        valid = []
-        for bi, v in enumerate(allvalues):
-            n = len(v)
-            pad = maxn - n
-            pv.append(F.pad(v, (0, 0, 0, pad)))
-            ps.append(F.pad(allanchors[bi], (0, pad), value=2 ** 60))
-            pr.append(F.pad(allropes[bi], (0, pad) if pos.rope.ndim == 2 else (0, 0, 0, pad)))
-            pd.append(F.pad(alldocs[bi], (0, pad), value=-1))
-            pc.append(F.pad(allcomplete[bi], (0, pad), value=2 ** 60))
-            valid.append(torch.arange(maxn, device=x.device) < n)
-        latent = norm(torch.stack(pv).to(x.dtype), cp.norm)
-        meta = Positions(torch.stack(ps), torch.stack(pr), torch.stack(pd), torch.stack(valid))
-        idx = a.indexer
-        k = norm(linear(latent.detach(), idx.wk), idx.k_norm)
-        k = quantize_cache(rotate(k, self.frequencies(a, meta)), 'index', self.quantized_cache)
-        bank = Bank(quantize_cache(rotate(latent, self.frequencies(a, meta)), 'main', self.quantized_cache), meta, torch.stack(pc), a.layer_id, 0 if state is None else state.generation, k)
-        if state is not None:
-            old = state.banks.get(a.layer_id)
-            # Batched ragged append is handled per request; prohibit padded persistent banks.
-            if b != 1:
-                raise ValueError('Persistent state uses one request; batch coordinator is separate')
-            if old is not None:
-                bank = old.cat(bank)
-            state.banks[a.layer_id] = bank
-            state.pending[a.layer_id] = pending
+
+def _fold(h, pre):
+    return (h.float() * pre[..., None]).sum(-2)
+
+
+def _lift(x, copies):
+    pre = x.new_zeros((*x.shape[:2], copies), dtype=torch.float32)
+    pre[..., 0] = 1
+    return x.unsqueeze(-2).expand(*x.shape[:2], copies, x.shape[-1]), pre
+
+
+class _MHC(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.copies, self.iters = cfg.hc_mult, cfg.hc_sinkhorn_iters
+        self.eps, self.norm_eps = cfg.hc_eps, cfg.norm_eps
+        width = (2 + self.copies) * self.copies
+        self.fn = nn.Parameter(torch.empty(width, cfg.dim * self.copies, dtype=torch.float32))
+        self.scale = nn.Parameter(torch.full((3,), cfg.hc_scale_init, dtype=torch.float32))
+        self.base = nn.Parameter(torch.zeros(width, dtype=torch.float32))
+        nn.init.normal_(self.fn, std=cfg.init_std)
+
+    def forward(self, hidden):
+        # Python/PyTorch fallback for fused_hc_backward.FusedHC and the
+        # normalized mHC GEMM. Keep the native FP32 Sinkhorn normalization order.
+        n = self.copies
+        x = hidden.flatten(-2).float()
+        mixed = F.linear(x, self.fn) * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
+        pre = torch.sigmoid(mixed[..., :n] * self.scale[0] + self.base[:n]) + self.eps
+        post = 2 * torch.sigmoid(mixed[..., n:2*n] * self.scale[1] + self.base[n:2*n])
+        comp = (mixed[..., 2*n:] * self.scale[2] + self.base[2*n:]).unflatten(-1, (n, n))
+        comp = comp.softmax(-1) + self.eps
+        comp = comp / (comp.sum(-2, keepdim=True) + self.eps)
+        for _ in range(self.iters - 1):
+            comp = comp / (comp.sum(-1, keepdim=True) + self.eps)
+            comp = comp / (comp.sum(-2, keepdim=True) + self.eps)
+        return pre, post, comp
+
+    @staticmethod
+    def update(x, residual, post, comp):
+        # Python/PyTorch fallback for fused_hc.hc_post and hc_cast_fusion.PostCast.
+        mixed = torch.einsum("bsij,bsid->bsjd", comp, residual.float())
+        return (mixed + post[..., None] * x.float().unsqueeze(-2)).to(residual.dtype)
+
+
+def _phase(rope, freq):
+    # 1D for text. THW support uses the native interleaving of rotary pairs.
+    if rope.ndim == 3:
+        axes = torch.arange(freq.numel(), device=rope.device) % 3
+        angle = rope.index_select(-1, axes).float() * freq
+    else:
+        angle = rope.float()[..., None] * freq
+    return torch.polar(torch.ones_like(angle), angle)
+
+
+def _rope_frequency(cfg, theta, *, compressed):
+    width = cfg.rope_head_dim
+    bands = torch.arange(width // 2, dtype=torch.float32)
+    base = theta ** (-2 * bands / width)
+    if not compressed or cfg.rope_factor == 1:
+        return base
+
+    def corrected_band(rotations):
+        return width * log(cfg.original_seq_len / (rotations * 2 * pi)) / (2 * log(theta))
+
+    low = max(floor(corrected_band(cfg.beta_fast)), 0)
+    high = min(ceil(corrected_band(cfg.beta_slow)), width - 1)
+    ramp = ((bands - low) / max(high - low, 1e-3)).clamp(0, 1)
+    return base * (1 - ramp) + base / cfg.rope_factor * ramp
+
+
+def _main_phase(cfg, phase):
+    # Keep the original frequency pairs and their THW axes when shortening
+    # the main suffix. The Indexer still uses the complete phase.
+    return phase[..., -(cfg.main_rope_dim // 2):]
+
+
+def _rotate(x, phase):
+    # Python/PyTorch fallback for industrial_gsm.fused_rope.rotate.
+    width = phase.shape[-1] * 2
+    z = torch.view_as_complex(x[..., -width:].float().unflatten(-1, (-1, 2)).contiguous())
+    if x.ndim == 4:
+        phase = phase.unsqueeze(-2)
+    y = torch.view_as_real(z * phase).flatten(-2).to(x.dtype)
+    return torch.cat((x[..., :-width], y), dim=-1)
+
+
+def _take(rows, indices):
+    b = torch.arange(rows.shape[0], device=rows.device)
+    return rows[b.view(-1, *([1] * (indices.ndim - 1))), indices.clamp_min(0)]
+
+
+def _window_indices(pos, width, offset, full_length):
+    # Python/PyTorch fallback for the cached decoder window metadata. Raw banks
+    # are consecutive physical sources; document checks stay separate from RoPE.
+    n = min(width, full_length)
+    target = pos.source[..., None] + torch.arange(1 - n, 1, device=pos.source.device)
+    if offset:
+        start = full_length - n
+        legal = (target >= start) & pos.valid[..., None]
+        return (target - start).masked_fill(~legal, -1)
+    bounded = target.clamp(0, full_length - 1)
+    legal = ((target >= 0) & _take(pos.valid, bounded) & pos.valid[..., None]
+             & (_take(pos.document, bounded) == pos.document[..., None]))
+    return target.masked_fill(~legal, -1)
+
+
+def _complete_groups(pos, ratio):
+    # Python/PyTorch fallback for CompressionLayout. Compute complete
+    # document-local groups once and reuse for every owner and feedback pass.
+    groups = []
+    offsets = torch.arange(1 - ratio, 1, device=pos.source.device)
+    for docs, valid in zip(pos.document, pos.valid, strict=True):
+        used = valid.nonzero().flatten()
+        if used.numel() < ratio:
+            groups.append(used.new_empty((0, ratio)))
+            continue
+        docs = docs[used]
+        ordinal = torch.arange(used.numel(), device=used.device)
+        start = F.pad(docs[1:] != docs[:-1], (1, 0), value=True)
+        since_start = ordinal - torch.where(start, ordinal, 0).cummax(dim=0).values
+        ends = ordinal[since_start % ratio == ratio - 1]
+        groups.append(used[ends[:, None] + offsets])
+    length = max(map(len, groups))
+    lengths = pos.source.new_tensor([len(row) for row in groups])
+    valid = torch.arange(length, device=pos.source.device)[None, :] < lengths[:, None]
+    return torch.stack([F.pad(row, (0, 0, 0, length - len(row))) for row in groups]), valid
+
+
+class _CompressedKV(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.ratio = cfg.compress_ratio
+        self.wkv = _linear(cfg.dim, cfg.head_dim, torch.float32, cfg.init_std)
+        self.wgate = _linear(cfg.dim, cfg.head_dim, torch.float32, cfg.init_std)
+        self.norm = nn.RMSNorm(cfg.head_dim, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
+        self.wk = _linear(cfg.head_dim, cfg.index_head_dim, cfg.storage_dtype, cfg.init_std)
+        self.k_norm = nn.RMSNorm(cfg.index_head_dim, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
+
+    def _encode(self, values, gates, phase):
+        # Python/PyTorch fallback for segmented compressed KV gate/pool/norm/RoPE.
+        pooled = (values * gates.softmax(dim=-2)).sum(dim=-2).to(self.norm.weight.dtype)
+        pooled = _norm(pooled, self.norm)
+        index_key = _norm(self.wk(pooled.detach()), self.k_norm)
+        return _rotate(pooled, _main_phase(self.cfg, phase)), _rotate(index_key, phase)
+
+    def forward(self, x, pos, phase, layout, cache, owner):
+        value, gate = self.wkv(x.float()), self.wgate(x.float())
+        if cache is not None and cache.length:
+            pending = cache.pending_groups.pop(owner, None)
+            anchor_phase, anchor = phase, pos.source
+            if pending is not None:
+                old_value, old_gate, anchor_phase, anchor = pending
+                value = torch.cat((old_value, value), dim=1)
+                gate = torch.cat((old_gate, gate), dim=1)
+            if value.shape[1] < self.ratio:
+                cache.pending_groups[owner] = (value, gate, anchor_phase, anchor)
+                kv, index = x.new_empty((1, 0, self.wkv.out_features)), x.new_empty((1, 0, self.wk.out_features))
+                bank = _Bank(kv, pos.source[:, :0], pos.source[:, :0], pos.document[:, :0], pos.valid[:, :0], index)
+            else:
+                kv, index = self._encode(value.unsqueeze(1), gate.unsqueeze(1), anchor_phase)
+                bank = _Bank(kv, anchor, pos.source, pos.document, pos.valid, index)
+            return cache.archives[owner].append(bank)
+
+        groups, valid = layout
+        anchor, ends = groups[..., 0], groups[..., -1]
+        kv, index = self._encode(_take(value, groups), _take(gate, groups), _take(phase, anchor))
+        bank = _Bank(kv, _take(pos.source, anchor), _take(pos.source, ends), _take(pos.document, anchor), valid, index)
+        if cache is not None:
+            cache.archives[owner] = _CacheBank()
+            cache.archives[owner].append(bank)
+            remainder = x.shape[1] % self.ratio
+            if remainder:
+                start = x.shape[1] - remainder
+                cache.pending_groups[owner] = (value[:, start:].clone(), gate[:, start:].clone(),
+                                               phase[:, start:start+1].clone(), pos.source[:, start:start+1].clone())
         return bank
 
-    def index(self, a, x, qr, pos, bank, candidates):
-        tile = getattr(self, 'inference_index_tile', 0)
-        if not self.training and (not torch.is_grad_enabled()) and (tile > 0) and (x.shape[1] > tile):
-            from .inference_ops import tiled_index
-            return tiled_index(self, a, x, qr, pos, bank, candidates, tile)
-        return self._reference_index(a, x, qr, pos, bank, candidates)
 
-    def _reference_index(self, a, x, qr, pos, bank, candidates):
-        ix = a.indexer
-        iq = linear(qr.detach(), ix.wq_b).unflatten(-1, (ix.n_heads, ix.index_head_dim))
-        iq = quantize_cache(rotate(iq, self.frequencies(a, pos)), 'index', self.quantized_cache)
-        weights = linear(x.detach(), ix.weights_proj) * (ix.softmax_scale * ix.n_heads ** (-0.5))
-        score = (torch.einsum('bshd,btd->bsht', iq, bank.index_key).relu() * weights.unsqueeze(-1)).sum(2)
-        legal = causal(pos, bank)
-        score = score.masked_fill(~legal, -torch.inf)
-        if a.layer_id == self.config['candidate_source_layer']:
-            bs = self.config['candidate_block_size']
-            nb = (score.shape[-1] + bs - 1) // bs
+class _Indexer(nn.Module):
+    def __init__(self, cfg, layer):
+        super().__init__()
+        dim = cfg.index_n_heads * cfg.index_head_dim
+        self.wq_b = _linear(cfg.q_lora_rank, dim, cfg.storage_dtype, cfg.init_std)
+        self.weights_proj = _linear(cfg.dim, cfg.index_n_heads, cfg.storage_dtype, cfg.init_std)
+        self.feedback = self.feedback_norm = self.feedback_up = None
+        if cfg.indexer_feedback:
+            # Match the experiment's insertion semantics. Adding the branch must
+            # leave the common backbone's initialization unchanged.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(cfg.seed + 10007 * (layer + 1))
+                self.feedback = _linear(cfg.dim, cfg.indexer_feedback_rank, cfg.storage_dtype, cfg.init_std)
+                self.feedback_norm = nn.RMSNorm(cfg.indexer_feedback_rank, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
+                self.feedback_up = _linear(cfg.indexer_feedback_rank, dim, cfg.storage_dtype, cfg.init_std, zero=True)
+        self.heads, self.head_dim = cfg.index_n_heads, cfg.index_head_dim
 
-            def pool(local_score, local_legal):
-                size = local_score.shape[-1]
-                blocks_n = (size + bs - 1) // bs
-                blocks = F.pad(local_score, (0, -size % bs), value=-torch.inf).unflatten(-1, (-1, bs)).amax(-1)
-                last = torch.where(local_legal, torch.arange(size, device=x.device), -1).amax(-1) // bs
-                blocks = blocks.masked_fill(torch.arange(blocks_n, device=x.device) == last[..., None], torch.inf)
-                top = blocks.topk(min(self.config['candidate_topk_blocks'], blocks_n), -1)
-                return torch.zeros_like(blocks, dtype=torch.bool).scatter_(-1, top.indices, top.values > -torch.inf).repeat_interleave(bs, -1)[..., :size]
-            packed = any((bank.positions.document[b, bank.positions.valid[b]].unique().numel() > 1 for b in range(x.shape[0])))
-            if not packed:
-                candidates = pool(score, legal)
-            else:
-                # Candidate blocks restart at each document, just like the
-                # compressed groups. Physical concatenation must not shift the
-                # second document's blocks or change its Reindex support.
-                candidates = torch.zeros_like(legal)
-                for b in range(x.shape[0]):
-                    for doc in bank.positions.document[b, bank.positions.valid[b]].unique_consecutive():
-                        rows = ((pos.document[b] == doc) & pos.valid[b]).nonzero().flatten()
-                        slots = ((bank.positions.document[b] == doc) & bank.positions.valid[b]).nonzero().flatten()
-                        if rows.numel() and slots.numel():
-                            chosen = pool(score[b][rows][:, slots], legal[b][rows][:, slots])
-                            candidates[b, rows[:, None], slots[None, :]] = chosen
-        elif a.layer_id > self.config['candidate_source_layer']:
-            legal = legal & candidates
-            score = score.masked_fill(~legal, -torch.inf)
-        k = min(ix.index_topk, bank.value.shape[1])
-        slots = score.detach().topk(k, -1, sorted=False).indices.sort(-1).values
-        valid = legal.gather(-1, slots)
-        # Canonical order: valid physical slots ascending, then invalid padding.
-        # Otherwise packed prior-document slots with -inf scores can land before
-        # valid rows, changing native BF16 GEMM reduction placement for the same
-        # logical attention support.
-        slots = torch.where(valid, slots, bank.value.shape[1]).sort(-1).values
-        valid = slots < bank.value.shape[1]
-        slots = slots.masked_fill(~valid, -1)
-        student = score.gather(-1, slots.clamp_min(0)).masked_fill(~valid, -1e+30)
-        return (slots, student, candidates)
+    def project(self, x, qr, phase, previous):
+        # Keep the base student isolated from the backbone. Only the previous
+        # token's feedback path carries KL gradients into the guide pass.
+        iq = self.wq_b(qr.detach())
+        if isinstance(previous, _FeedbackRows):
+            flat = iq.flatten(0, 1)
+            rows = previous.rows
+            update = flat.index_select(0, rows) + self._feedback_projection(previous.hidden)
+            iq = flat.index_copy(0, rows, update).view_as(iq)
+        elif previous is not None:
+            iq = iq + self._feedback_projection(previous)
+        iq = _rotate(iq.unflatten(-1, (self.heads, self.head_dim)), phase)
+        weights = self.weights_proj(x.detach()) * ((self.heads * self.head_dim) ** -0.5)
+        return iq, weights
 
-    def attention(self, a, x, pos, shared, state, request, trace):
-        qr, q = self.query(a, x, pos)
-        value = quantize_cache(rotate(norm(linear(x, a.wkv), a.kv_norm), self.frequencies(a, pos)), 'swa', self.quantized_cache)
-        window = Bank(value, pos, pos.source, a.layer_id, 0 if state is None else state.generation)
-        if state is not None:
-            old = state.windows.get(a.layer_id)
-            if old is not None:
-                window = old.cat(window)
-            # clone bounded tails to avoid retaining full prompt storage via a view
-            tail = window.select(slice(-a.window_size, None))
-            state.windows[a.layer_id] = Bank(tail.value.clone(), Positions(*(v.clone() for v in (tail.positions.source, tail.positions.rope, tail.positions.document, tail.positions.valid))), tail.complete.clone(), tail.owner, tail.generation)
-        wi = window_indices(pos, window, a.window_size)
-        student = None
-        slots = None
-        bank = None
-        if a.is_kv_source:
-            shared['bank'] = self.compress(a, x, pos, state)
-        if a.compress_ratio:
-            bank = shared['bank']
-            if a.is_index_source:
-                if bank.value.shape[1]:
-                    slots, student, shared['candidates'] = self.index(a, x, qr, pos, bank, shared.get('candidates'))
-                else:
-                    slots = torch.empty((*x.shape[:2], 0), device=x.device, dtype=torch.long)
-                shared['selection'] = Selection(slots, request, bank.owner, a.layer_id, bank.generation, pos.source, pos.document, bank.value.shape[1])
-            selection = shared['selection']
-            selection.validate(bank, pos, request)
-            slots = selection.slots
-        out = self.attend_banks(q, window, wi, a.attn_sink, bank, slots)
-        aux = x.new_zeros((), dtype=torch.float32)
-        if self.training and student is not None:
+    def _feedback_projection(self, previous):
+        reduced = self.feedback(previous.to(self.feedback.weight.dtype))
+        return self.feedback_up(_norm(reduced, self.feedback_norm))
+
+
+def _legal(pos, bank, lo, hi, first=0, last=None):
+    return (pos.valid[:, lo:hi, None] & bank.valid[:, None, first:last]
+            & (pos.document[:, lo:hi, None] == bank.document[:, None, first:last])
+            & (pos.source[:, lo:hi, None] >= bank.complete[:, None, first:last]))
+
+
+@torch.no_grad()
+def _select_slots(cfg, pos, bank, iq, weights, reuse=None, changed=None, *, decoding=False, full_sequence=False):
+    """Python/PyTorch fallback for tiled Indexer score and TopK kernels."""
+    size = bank.value.shape[1]
+    k = min(cfg.index_topk, size)
+    if not k:
+        return pos.source.new_empty((*pos.source.shape, 0))
+    if size <= k:
+        # Every legal key is selected. Skip q·k entirely in inference here.
+        if decoding:
+            return torch.arange(size, device=pos.source.device).view(1, 1, -1)
+        return _all_legal_slots(pos, bank, 0, pos.source.shape[1], size, k)
+    if iq is None or weights is None:
+        raise ValueError("Indexer scores are needed when the archive exceeds TopK")
+    count = pos.source.shape[1]
+    output = reuse.clone() if reuse is not None else pos.source.new_empty((*pos.source.shape, k))
+    first_query = 0
+    if changed is not None:
+        active_cols = changed.any(dim=0).nonzero().flatten()
+        if not active_cols.numel():
+            return output
+        first_query = int(active_cols[0]) // cfg.query_tile * cfg.query_tile
+    for lo in range(first_query, count, cfg.query_tile):
+        hi = min(count, lo + cfg.query_tile)
+        # Fresh banks are ordered by group completion. No packed document can
+        # complete its i-th physical slot in fewer than i * ratio valid tokens.
+        end = min(size, hi // cfg.compress_ratio) if full_sequence else size
+        if end <= k:
+            output[:, lo:hi] = _all_legal_slots(pos, bank, lo, hi, end, k)
+            continue
+        top_indices = top_scores = None
+        for first in range(0, end, cfg.index_key_tile):
+            last = min(end, first + cfg.index_key_tile)
+            indices = torch.arange(first, last, device=pos.source.device).expand(*output[:, lo:hi].shape[:2], -1)
+            score = (torch.einsum("bqhd,bkd->bqhk", iq[:, lo:hi], bank.index_key[:, first:last]).relu()
+                     * weights[:, lo:hi, :, None]).sum(-2)
+            score = score.masked_fill(~_legal(pos, bank, lo, hi, first, last), -torch.inf)
+            if top_indices is not None:
+                indices = torch.cat((top_indices, indices), dim=-1)
+                score = torch.cat((top_scores, score), dim=-1)
+            # Stable ties go to earlier physical slots. Maintain canonical
+            # physical order before each merge, independently of future length.
+            order = score.argsort(dim=-1, descending=True, stable=True)[..., :k]
+            top_indices, canonical = indices.gather(-1, order).sort(-1)
+            top_scores = score.gather(-1, order).gather(-1, canonical)
+        selected = top_indices.masked_fill(~top_scores.isfinite(), size).sort(-1).values
+        selected = selected.masked_fill(selected == size, -1)
+        if changed is not None:
+            selected = torch.where(changed[:, lo:hi, None], selected, reuse[:, lo:hi])
+        output[:, lo:hi] = selected
+    return output
+
+
+def _all_legal_slots(pos, bank, lo, hi, end, width):
+    slot = torch.arange(end, device=pos.source.device)
+    selected = torch.where(_legal(pos, bank, lo, hi, 0, end), slot, end).sort(-1).values
+    return F.pad(selected.masked_fill(selected == end, -1), (0, width - end), value=-1)
+
+
+def _indexer_log_probs(iq, weights, key, slots):
+    ik = _take(key, slots)
+    student = (torch.einsum("bqhd,bqkd->bqhk", iq, ik).relu() * weights[..., None]).sum(-2).float()
+    return student.masked_fill(slots < 0, -1e30).log_softmax(-1)
+
+
+def _sparse_attention(cfg, q, sink, window, wi, archive, slots, iq, weights, *,
+                      decoding=False, group_log_probs=None):
+    """Selected history and windows share a softmax, with a zero-value sink.
+
+    This is the PyTorch fallback for rotary_free_cuda attention and the
+    detached indexed teacher. The existing RFV kernel specializes to
+    128-wide Keys and 96-wide Values.
+    """
+    pieces, kl = [], q.new_zeros((), dtype=torch.float32)
+    n = wi.shape[-1]
+    for lo in range(0, q.shape[1], cfg.query_tile):
+        hi = min(q.shape[1], lo + cfg.query_tile)
+        ws = wi[:, lo:hi]
+        # A valid single-token request reads the entire ordered ring directly.
+        keys, valid = (window.unsqueeze(1) if decoding else _take(window, ws)), ws.ge(0)
+        if slots is not None and slots.shape[-1]:
+            chosen = slots[:, lo:hi]
+            keys = torch.cat((keys, _take(archive.value, chosen)), dim=-2)
+            valid = torch.cat((valid, chosen.ge(0)), dim=-1)
+        # The sink has logit mass and contributes exactly zero value.
+        keys = keys.float()
+        score = torch.einsum("bqhd,bqkd->bqhk", q[:, lo:hi].float(), keys) * cfg.head_dim**-0.5
+        score = score.masked_fill(~valid.unsqueeze(-2), -torch.inf)
+        sink_slot = sink.float().view(1, 1, -1, 1).expand(*score.shape[:-1], 1)
+        prob = torch.cat((score, sink_slot), dim=-1).softmax(-1)[..., :-1]
+        pieces.append(torch.einsum("bqhk,bqkd->bqhd", prob, keys[..., :cfg.value_head_dim]).to(q.dtype))
+        if (iq is not None or group_log_probs is not None) and slots is not None and slots.shape[-1]:
             with torch.no_grad():
-                values, valid = self.attention_values(window, wi, bank, slots)
-                prob = selected_probabilities(q.detach(), values, valid, a.attn_sink.detach())
-                target = compressed_teacher(prob, wi.shape[-1])
-            aux = indexer_kl_sum(student, target, slots >= 0, pos.valid)
-        if trace is not None:
-            trace[a.layer_id] = dict(selection=slots, bank=bank, window=window, query=q, attention_out=out)
-        return (self.output(a, out, pos), aux)
+                teacher = prob[..., n:].sum(-2)
+                teacher = teacher / teacher.sum(-1, keepdim=True).clamp_min(1e-20)
+            student = (group_log_probs[:, lo:hi] if group_log_probs is not None else
+                       _indexer_log_probs(iq[:, lo:hi], weights[:, lo:hi], archive.index_key, chosen))
+            kl = kl + (teacher * (teacher.clamp_min(1e-30).log() - student)).masked_fill(chosen < 0, 0).sum()
+    return torch.cat(pieces, dim=1), kl
 
-    def moe(self, ffn, x, pos, counts):
-        if not self.training and (not torch.is_grad_enabled()) and getattr(self, 'inference_expert_dispatch', False):
-            from .inference_ops import expert_dispatch
-            return expert_dispatch(self, ffn, x, pos, counts)
-        return self._reference_moe(ffn, x, pos, counts)
 
-    def _reference_moe(self, ffn, x, pos, counts):
-        shape = x.shape
-        flat = x.flatten(0, 1)
-        gate = ffn.gate
-        score = F.softplus(F.linear(flat.float(), gate.weight.float()) / gate.gate_temp).sqrt()
-        ids = (score + self.routing_bias(gate, pos)).topk(gate.topk, -1).indices
-        weights = score.gather(-1, ids)
-        if gate.norm_topk_prob and gate.topk > 1:
-            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
-        weights = weights * gate.route_scale
-        counts[ffn.layer_id] = self.route_counts(ids, pos, ffn.n_routed_experts)
+class _RawKV(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.wkv = _linear(cfg.dim, cfg.head_dim, cfg.storage_dtype, cfg.init_std)
+        self.norm = nn.RMSNorm(cfg.head_dim, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
 
-        def expert(mod, inp, weight=None):
-            up = linear(inp, mod.w3).float()
-            g = linear(inp, mod.w1).float()
-            if mod.swiglu_limit > 0:
-                up = up.clamp(-mod.swiglu_limit, mod.swiglu_limit)
-                g = g.clamp_max(mod.swiglu_limit)
-            z = F.silu(g) * up
-            if weight is not None:
-                z = z * weight
-            return linear(z.to(inp.dtype), mod.w2)
-        result = torch.zeros_like(flat, dtype=torch.float32)
-        # Opt-in TP1 decode path: a single host transfer replaces a nonzero
-        # synchronization for every expert. Keep ascending expert addition
-        # order, selected rows/weights and the expert GEMMs unchanged.
-        decode_routes = None
-        if getattr(self, 'single_token_expert_dispatch', False) and len(flat) == 1:
-            decode_routes = sorted(((expert_id, k) for k, expert_id in enumerate(ids[0].tolist())))
-        dispatch = enumerate(ffn.experts) if decode_routes is None else ((i, ffn.experts[i]) for i, _ in decode_routes)
-        for ordinal, (i, ex) in enumerate(dispatch):
-            if decode_routes is None:
-                rows, k = (ids == i).nonzero(as_tuple=True)
+    def forward(self, x, pos, phase, ring):
+        value = _rotate(_norm(self.wkv(x.to(self.wkv.weight.dtype)), self.norm), phase)
+        if ring is None:
+            return value
+        bank = _Bank(value, pos.source, pos.source, pos.document, pos.valid)
+        decoding = ring.count > 0
+        recent = ring.append(bank)
+        return recent.value if decoding else value
+
+
+class _SiTUExpert(nn.Module):
+    def __init__(self, width, intermediate, cfg):
+        super().__init__()
+        self.gate_up = _linear(width, 2 * intermediate, cfg.storage_dtype, cfg.init_std)
+        self.down = _linear(intermediate, width, cfg.storage_dtype, cfg.init_std)
+
+    def forward(self, x):
+        # PyTorch fallback for the fused SiTU-GLU kernel in gsm6b_ablation.latent_moe.
+        gate, up = self.gate_up(x).float().chunk(2, dim=-1)
+        activated = (4 * (gate / 4).tanh() * gate.sigmoid()) * (25 * (up / 25).tanh())
+        return self.down(activated.to(x.dtype))
+
+
+class _StableLatentMoE(nn.Module):
+    """K3.1 expert computation and score-space Quantile Balancing."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.topk = cfg.n_activated_experts
+        self.router = _linear(cfg.dim, cfg.n_routed_experts, torch.float32, cfg.init_std)
+        self.register_buffer("routing_bias", torch.zeros(cfg.n_routed_experts, dtype=torch.float32))
+        self.down_proj = _linear(cfg.dim, cfg.moe_latent_dim, cfg.storage_dtype, cfg.init_std)
+        self.experts = nn.ModuleList(_SiTUExpert(cfg.moe_latent_dim, cfg.ffn_dim, cfg)
+                                     for _ in range(cfg.n_routed_experts))
+        self.routed_norm = nn.RMSNorm(cfg.moe_latent_dim, eps=cfg.moe_rms_eps, dtype=cfg.storage_dtype)
+        self.up_proj = _linear(cfg.moe_latent_dim, cfg.dim, cfg.storage_dtype, cfg.init_std)
+        # One wider GEMM implements the sum of full-width shared experts.
+        self.shared_experts = _SiTUExpert(cfg.dim, cfg.ffn_dim * cfg.n_shared_experts, cfg)
+
+    def _histogram_range(self, bins):
+        bias = self.routing_bias.float()
+        return bias.amin() - 1, (bias.amax() - bias.amin() + 2) / bins
+
+    @torch.no_grad()
+    def _accumulate_histogram(self, scores, cutoff, valid, histogram):
+        # PyTorch fallback for the fused per-expert QB histogram scatter.
+        bins = histogram.shape[-1]
+        lo, width = self._histogram_range(bins)
+        for begin in range(0, len(scores), 4096):
+            rows = slice(begin, begin + 4096)
+            required_bias = cutoff[rows] - scores[rows]
+            index = ((required_bias - lo) / width).long().clamp_(0, bins - 1)
+            count = valid[rows].to(histogram.dtype).expand(histogram.shape[0], -1)
+            histogram.scatter_add_(1, index.T, count)
+
+    @torch.no_grad()
+    def update_bias(self, histogram):
+        cumulative = histogram.cumsum(-1)
+        experts = histogram.shape[0]
+        target = cumulative[:, -1:] * self.topk
+        rank = (target + experts - 1) // experts
+        bucket = (cumulative < rank).sum(-1, keepdim=True)
+        count = histogram.gather(-1, bucket)
+        before = cumulative.gather(-1, bucket) - count
+        fraction = ((target - before * experts) / (count.clamp_min(1) * experts)).clamp_(0, 1)
+        lo, width = self._histogram_range(histogram.shape[-1])
+        bias = lo + (bucket + fraction).flatten() * width
+        self.routing_bias.copy_(torch.where(target[0] > 0, bias - bias.mean(), self.routing_bias))
+
+    def forward(self, hidden, valid, histogram):
+        x = hidden.flatten(0, 1)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            scores = F.linear(x.float(), self.router.weight.float()).sigmoid()
+        with torch.no_grad():
+            biased = scores + self.routing_bias.float()
+            # The same tie order is used in training, prefill, and decoding.
+            choices = biased.argsort(dim=-1, descending=True, stable=True)
+            ids = choices[:, :self.topk]
+            if histogram is not None:
+                cutoff = biased.gather(-1, choices[:, self.topk:self.topk + 1])
+                self._accumulate_histogram(scores, cutoff, valid.flatten(), histogram)
+        weights = scores.gather(-1, ids)
+        weights = weights / weights.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+
+        # PyTorch fallback for route permutation, grouped GEMM and expert combine.
+        # Batch the routed rows per expert. Restore token/route order once before
+        # reducing, so accumulation does not depend on expert execution order.
+        latent = self.down_proj(x)
+        routes = ids.flatten()
+        order = routes.argsort(stable=True)
+        counts = routes.bincount(minlength=len(self.experts)).tolist()
+        packed = latent[order // self.topk]
+        outputs = [expert(rows) for expert, rows in zip(self.experts, packed.split(counts), strict=True) if len(rows)]
+        inverse = torch.empty_like(order)
+        inverse.scatter_(0, order, torch.arange(len(order), device=order.device))
+        selected = torch.cat(outputs)[inverse].unflatten(0, ids.shape)
+        aggregate = (selected.float() * weights[..., None]).sum(1).to(latent.dtype)
+        routed = self.up_proj(_norm(aggregate, self.routed_norm))
+        return (routed.float() + self.shared_experts(x).float()).to(x.dtype).reshape_as(hidden)
+
+
+class _Block(nn.Module):
+    def __init__(self, cfg, layer):
+        super().__init__()
+        self.cfg, self.number = cfg, layer
+        dtype = cfg.storage_dtype
+        self.encoder = layer < cfg.encoder_layers
+        self.compressed = self.encoder and bool(cfg.encoder_kv_layers) and layer >= cfg.encoder_kv_layers[0]
+        self.attn_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps, dtype=dtype)
+        self.ffn_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps, dtype=dtype)
+        self.wq_a = _linear(cfg.dim, cfg.q_lora_rank, dtype, cfg.init_std)
+        self.q_norm = nn.RMSNorm(cfg.q_lora_rank, eps=cfg.norm_eps, dtype=dtype)
+        self.wq_b = _linear(cfg.q_lora_rank, cfg.n_heads * cfg.head_dim, dtype, cfg.init_std)
+        self.sink = nn.Parameter(torch.zeros(cfg.n_heads, dtype=torch.float32))
+        # Draw the old per-head layout so that narrowing O preserves the seed
+        # stream and the initial weights of each retained channel.
+        wo = torch.empty(cfg.o_groups, cfg.o_lora_rank, cfg.n_heads // cfg.o_groups, cfg.head_dim, dtype=dtype)
+        nn.init.normal_(wo, std=cfg.init_std)
+        self.wo_a = nn.Parameter(wo[..., :cfg.value_head_dim].contiguous().flatten(-2))
+        self.wo_b = _linear(cfg.o_groups * cfg.o_lora_rank, cfg.dim, dtype, cfg.init_std)
+        self.raw = _RawKV(cfg) if self.encoder else None
+        owner = layer in cfg.encoder_kv_layers
+        self.archive = _CompressedKV(cfg) if owner else None
+        self.indexer = _Indexer(cfg, layer) if owner else None
+        self.attn_hc, self.ffn_hc = _MHC(cfg), _MHC(cfg)
+        self.moe = _StableLatentMoE(cfg) if cfg.n_routed_experts else None
+        if self.moe is None:
+            self.gate_up = _linear(cfg.dim, 2 * cfg.ffn_dim, dtype, cfg.init_std)
+            self.down = _linear(cfg.ffn_dim, cfg.dim, dtype, cfg.init_std)
+
+    def forward(self, h, pre, pos, phase, window_indices, layout, archive, slots, window, group_log_probs,
+                *, cache, feedback, feedback_mask, old_slots, calculate_aux, replay_slots, moe_histogram):
+        cfg = self.cfg
+        decoding = cache is not None and cache.length > 0
+        next_pre, post, comp = self.attn_hc(h)
+        x = _norm(_fold(h, pre).to(self.wq_a.weight.dtype), self.attn_norm)
+        qr = _norm(self.wq_a(x), self.q_norm)
+        main_phase = _main_phase(cfg, phase)
+        q = _rotate(self.wq_b(qr).unflatten(-1, (cfg.n_heads, cfg.head_dim)), main_phase)
+        if self.raw is not None:
+            ring = None if cache is None else cache.encoder_windows[self.number]
+            window = self.raw(x, pos, main_phase, ring)
+        iq = weights = None
+        if self.archive is not None:
+            archive = self.archive(x, pos, phase, layout, cache, self.number)
+            size = archive.value.shape[1]
+            if size and (calculate_aux or size > cfg.index_topk):
+                iq, weights = self.indexer.project(x, qr, phase, feedback)
+            if replay_slots:
+                slots = replay_slots[0]
             else:
-                rows = ids.new_zeros(1)
-                k = ids.new_full((1,), decode_routes[ordinal][1])
-            if rows.numel():
-                result = result.index_add(0, rows, expert(ex, flat[rows], weights[rows, k, None]).float())
-        result = result + expert(ffn.shared_experts, flat)
-        return result.to(x.dtype).reshape(shape)
+                slots = _select_slots(cfg, pos, archive, iq, weights, reuse=old_slots, changed=feedback_mask,
+                                      decoding=decoding, full_sequence=not decoding)
+                if replay_slots is not None:
+                    replay_slots.append(slots)
+            group_log_probs = None
+            if cfg.indexer_group_supervision and calculate_aux and iq is not None:
+                # The owner scores its selected support once. All consumers of
+                # this archive and selection backpropagate into the same student.
+                log_probs = []
+                for start in range(0, q.shape[1], cfg.query_tile):
+                    rows = slice(start, start + cfg.query_tile)
+                    log_probs.append(_indexer_log_probs(iq[:, rows], weights[:, rows], archive.index_key, slots[:, rows]))
+                group_log_probs = torch.cat(log_probs, dim=1)
+        out, auxiliary = _sparse_attention(
+            cfg, q, self.sink, window, window_indices, archive, slots,
+            iq if calculate_aux and group_log_probs is None else None, weights if calculate_aux else None,
+            decoding=decoding, group_log_probs=group_log_probs,
+        )
+        out = out.flatten(-2)
+        grouped = out.unflatten(-1, (cfg.o_groups, -1))
+        # Python/PyTorch fallback for industrial_gsm.grouped_low_rank_o.
+        out = self.wo_b(torch.einsum("bsgd,god->bsgo", grouped, self.wo_a).flatten(-2))
+        h = self.attn_hc.update(out, h, post, comp)
+        ff_pre, post, comp = self.ffn_hc(h)
+        weight = self.gate_up.weight if self.moe is None else self.moe.down_proj.weight
+        x = _norm(_fold(h, next_pre).to(weight.dtype), self.ffn_norm)
+        if self.moe is None:
+            # PyTorch fallback for fused Dense SwiGLU in existing Dense checkpoints.
+            gate, up = self.gate_up(x).float().chunk(2, dim=-1)
+            z = F.silu(gate.clamp_max(cfg.swiglu_limit)) * up.clamp(-cfg.swiglu_limit, cfg.swiglu_limit)
+            out = self.down(z.to(x.dtype))
+        else:
+            # The original invocation consumes this handle. Checkpoint replay
+            # computes the same routing and never updates the histogram again.
+            out = self.moe(x, pos.valid, moe_histogram.pop() if moe_histogram else None)
+        h = self.ffn_hc.update(out, h, post, comp)
+        return h, ff_pre, auxiliary, archive, slots, group_log_probs
 
-    def routing_bias(self, gate, pos):
-        return gate.bias
 
-    def route_counts(self, ids, pos, experts):
-        return torch.bincount(ids[pos.valid.flatten()].flatten(), minlength=experts).detach()
+class GroupedGSM(nn.Module):
+    """GSM U with grouped Encoder archives, native Engram and optional shared-qr feedback."""
 
-    def prefill(self, ids, positions=None, *, keep_state=True, query_rows=None, inputs_embeds=None):
-        """Generation prefill with a bounded inference path and a reference fallback."""
-        from .inference_ops import prefill
-        return prefill(self, ids, positions, keep_state=keep_state, query_rows=query_rows, inputs_embeds=inputs_embeds)
+    def __init__(self, config: GSMConfig, engram_token_map=None):
+        super().__init__()
+        self.config = cfg = config
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(cfg.seed)
+            self.embedding = nn.Embedding(cfg.vocab_size, cfg.dim, dtype=cfg.storage_dtype)
+            nn.init.normal_(self.embedding.weight, std=cfg.init_std)
+            self.layers = nn.ModuleList(_Block(cfg, layer) for layer in range(cfg.total_layers))
+            self.memory_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
+            self.memory = _RawKV(cfg)
+            self.final_norm = nn.RMSNorm(cfg.dim, eps=cfg.norm_eps, dtype=cfg.storage_dtype)
+            self.lm_head = _linear(cfg.dim, cfg.vocab_size, torch.float32, cfg.init_std)
+        self.engram = _Engram(cfg, engram_token_map) if cfg.engram_layers else None
+        boundaries = (*cfg.encoder_kv_layers, cfg.encoder_layers)
+        self._indexer_group_sizes = {
+            owner: stop - owner for owner, stop in zip(boundaries, boundaries[1:])
+        } if cfg.indexer_group_supervision else {}
+        self.register_buffer("base_freq", _rope_frequency(cfg, cfg.rope_theta, compressed=False), persistent=False)
+        self.register_buffer("compress_freq", _rope_frequency(cfg, cfg.compress_rope_theta, compressed=True), persistent=False)
+        self._moe_histograms = None
 
-    def forward(self, ids, positions=None, state=None, keep_state=False, query_rows=None, trace=False, inputs_embeds=None):
-        if self.training and self.activation_checkpointing:
-            if state is not None or keep_state or query_rows is not None or trace:
-                raise ValueError('Checkpointed training forbids persistent state, pruning and traces')
-            from torch.utils.checkpoint import checkpoint
-            # Whole-model reference checkpoint: each recomputation owns fresh banks,
-            # selections and routing counts. No persistent state is committed here.
-            return checkpoint(self._forward, ids, positions, inputs_embeds=inputs_embeds, use_reentrant=False)
-        return self._forward(ids, positions, state, keep_state, query_rows, trace, inputs_embeds)
+    @torch.no_grad()
+    def load_pretrained_for_feedback(self, state_dict):
+        """Start full-model mid-training from matching feedback-off weights.
 
-    def _forward(self, ids, positions=None, state=None, keep_state=False, query_rows=None, trace=False, inputs_embeds=None):
-        if self.training and (state is not None or keep_state or query_rows is not None):
-            raise ValueError('Training covers all positions and never mutates request state')
-        pos = text_positions(ids, 0 if state is None else state.consumed) if positions is None else positions
-        state = state.fork() if state is not None else RequestState('default') if keep_state else None
-        request = 'training' if state is None else state.identity
-        embedded = F.embedding(ids, self.weights.embed.weight) if inputs_embeds is None else inputs_embeds
-        if embedded.shape != (*ids.shape, self.config['dim']):
-            raise ValueError('Embedding shape mismatch')
-        h = embedded.unsqueeze(2).repeat(1, 1, self.config['hc_mult'], 1)
-        pre = h.new_zeros((*h.shape[:2], self.config['hc_mult']), dtype=torch.float32)
-        pre[..., 0] = 1
-        shared = {}
+        Call before creating the optimizer. The zero up-projections preserve
+        the original function. The first KL update can train them, then the
+        guide path can propagate a nonzero gradient into the backbone.
+        """
+        if not self.config.indexer_feedback:
+            raise ValueError("Construct with indexer_feedback=True before loading weights for feedback training")
+        weights = self.state_dict()
+        new_names = {name for name in weights if ".indexer.feedback" in name}
+        if set(state_dict) != set(weights) - new_names:
+            raise ValueError("Expected matching standalone backbone weights with only feedback modules absent")
+        if self.engram is not None and not torch.equal(
+            state_dict["engram.token_map"].cpu(), self.engram.token_map.cpu()
+        ):
+            raise ValueError("Pretraining and feedback training must use the same Engram token map")
+        self.load_state_dict(state_dict, strict=False)
+        for layer in self.layers:
+            if layer.indexer is not None:
+                layer.indexer.feedback_up.weight.zero_()
+        self.requires_grad_(True)
+
+    def optimizer_groups(self, base_lr, **options):
+        """Apply the configured LR multiplier to Engram table weights only."""
+        tables = [] if self.engram is None else [layer.embed.weight for layer in self.engram.layers.values()]
+        table_ids = {id(p) for p in tables}
+        groups = [{"params": [p for p in self.parameters() if p.requires_grad and id(p) not in table_ids],
+                   **options, "lr": base_lr}]
+        if tables:
+            groups.append({"params": tables, **options, "lr": base_lr * self.config.engram_lr_multiplier})
+        return groups
+
+    def begin_moe_step(self):
+        """Start collecting QB statistics across the training microbatches."""
+        cfg = self.config
+        if not self.training or not cfg.n_routed_experts or self._moe_histograms is not None:
+            raise RuntimeError("Begin a new QB step on a training model with Stable LatentMoE")
+        self._moe_histograms = torch.zeros((cfg.total_layers, cfg.n_routed_experts, cfg.moe_qb_bins),
+                                          device=self.embedding.weight.device, dtype=torch.int64)
+
+    @torch.no_grad()
+    def finish_moe_step(self, *, process_group=None, update=True):
+        """Pool one logical step and commit the bias for the next forward.
+
+        Call after all backward passes and the optimizer step. With DDP,
+        supply the process group covering distinct training samples (world
+        by default) and enable find_unused_parameters because a rank may
+        route no tokens to an expert. Pass update=False to discard a skipped
+        optimizer step. Save checkpoints between QB steps.
+        """
+        histograms = self._moe_histograms
+        if histograms is None:
+            raise RuntimeError("Call begin_moe_step before finishing a QB step")
+        if update:
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(histograms, group=process_group)
+            elif process_group is not None:
+                raise RuntimeError("Initialize torch.distributed before passing a QB process group")
+            for layer, histogram in zip(self.layers, histograms, strict=True):
+                layer.moe.update_bias(histogram)
+        self._moe_histograms = None
+
+    def _positions(self, ids, docs, rope, valid, cache):
+        previous = 0 if cache is None else cache.length
+        supplied_docs, supplied_valid = docs is not None, valid is not None
+        source = torch.arange(previous, previous + ids.shape[1], device=ids.device).expand_as(ids)
+        if valid is None:
+            valid = torch.ones_like(ids, dtype=torch.bool)
+        if docs is None:
+            docs = torch.zeros_like(ids) if not previous else cache.last_document.expand_as(ids)
+        if (docs.shape != ids.shape or valid.shape != ids.shape or docs.dtype != torch.long
+                or valid.dtype != torch.bool or docs.device != ids.device or valid.device != ids.device):
+            raise ValueError("Provide token-aligned long document IDs and boolean validity")
+        if rope is None:
+            if not previous:
+                rope = source
+                if supplied_docs and cache is None:
+                    starts = F.pad(docs[:, 1:] != docs[:, :-1], (1, 0), value=True)
+                    rope = source - torch.where(starts, source, 0).cummax(dim=1).values
+                if supplied_valid and cache is None:
+                    rope = rope.masked_fill(~valid, 0)
+            elif cache.last_rope.ndim == 2:
+                rope = cache.last_rope + 1
+            else:
+                # Text occupies (p,p,p); callers can give explicit THW for
+                # custom media continuation or a nondefault coordinate policy.
+                rope = (cache.last_rope.amax(dim=-1, keepdim=True) + 1).expand_as(cache.last_rope)
+        if rope.shape not in (ids.shape, (*ids.shape, 3)) or rope.dtype != torch.long or rope.device != ids.device:
+            raise ValueError("Provide token-aligned long 1D or THW positions")
+        if cache is not None:
+            if (supplied_valid and not valid.all()) or (supplied_docs and not previous and not (docs == docs[:, :1]).all()):
+                raise ValueError("A streaming cache holds one unpadded document")
+            if previous and ((supplied_docs and not torch.equal(docs, cache.last_document))
+                             or rope.ndim != cache.last_rope.ndim):
+                raise ValueError("Keep the request document and rotary coordinate type during decoding")
+        return _Positions(source, rope, docs, valid)
+
+    def _run(self, h, pre, ctx, start, stop, *, cache=None, feedback=None, feedback_mask=None,
+             reuse=None, guide_slots=None, calculate_aux=False, moe_histograms=None):
+        """Share Encoder archives by group and one Decoder window across all Decoder layers."""
+        cfg = self.config
+        pos, geometry, layout, hashes, active, engram_rows = ctx
+        base, compressed, raw_indices, memory_indices = geometry
+        archive = slots = memory_window = group_log_probs = None
+        consumers = 1
         aux = h.new_zeros((), dtype=torch.float32)
-        counts = {}
-        tr = {} if trace else None
-        for layer in self.weights.layers:
-
-            def mixes(h, kind):
-                z = h.flatten(2).float()
-                mix = F.linear(z, getattr(layer, 'hc_' + kind + '_fn')) * torch.rsqrt(z.square().mean(-1, keepdim=True) + layer.norm_eps)
-                fn = self.split_hc
-                return fn(mix, getattr(layer, 'hc_' + kind + '_scale'), getattr(layer, 'hc_' + kind + '_base'), layer.hc_mult, layer.hc_sinkhorn_iters, layer.hc_eps)
-            ap, post, comb = mixes(h, 'attn')
-            x = self.pre_hc(h.float(), pre).to(h.dtype)
-            out, loss = self.attention(layer.attn, norm(x, layer.attn_norm), pos, shared, state, request, tr)
-            h = self.post_hc(out, h, post, comb).to(out.dtype)
+        for i in range(start, stop):
+            layer = self.layers[i]
+            if i == cfg.encoder_layers:
+                memory = _fold(h, pre)
+                x = _norm(memory, self.memory_norm)
+                # Project once per Encoder pass, outside Decoder activation checkpoints.
+                ring = None if cache is None else cache.decoder_window
+                memory_window = self.memory(x, pos, _main_phase(cfg, compressed), ring)
+                h, pre = _lift(memory, cfg.hc_mult)
+                archive = slots = group_log_probs = None
+                consumers = 1
+            elif i in self._indexer_group_sizes:
+                consumers = self._indexer_group_sizes[i]
+            if hashes is not None and i in self.engram.layer_index:
+                h = self.engram.layers[str(i)](h, hashes[:, :, self.engram.layer_index[i]], active, engram_rows)
+            if i == cfg.total_layers - 1 and cfg.indexer_feedback_source == "last_block_input":
+                # Exactly the streams and pre weights consumed by _Block.attn_norm,
+                # including any Decoder entry lift and this layer's Engram update.
+                if guide_slots is not None:
+                    # The caller folds only the needed predecessor rows.
+                    return h, pre, aux
+                if cache is not None and cache.indexer_feedback:
+                    # Materialize just one vector. The full last block below
+                    # still supplies logits.
+                    cache.previous_hidden = _fold(h[:, -1:], pre[:, -1:])
+            phase = compressed if layer.compressed or not layer.encoder else base
+            wi = raw_indices if layer.encoder else memory_indices
+            args = (h, pre, pos, phase, wi, layout, archive, slots, memory_window, group_log_probs)
+            options = dict(cache=cache, feedback=feedback, feedback_mask=feedback_mask,
+                           old_slots=None if reuse is None else reuse.get(i), calculate_aux=calculate_aux,
+                           replay_slots=None,
+                           moe_histogram=None if moe_histograms is None else [moe_histograms[i]])
+            if self.training and torch.is_grad_enabled() and i in cfg.checkpoint_layers:
+                if layer.indexer is not None and cfg.replay_index_selection:
+                    # Reuse the selected slots and recompute their differentiable scores.
+                    options["replay_slots"] = []
+                result = checkpoint(layer, *args, use_reentrant=False, **options)
+            else:
+                result = layer(*args, **options)
+            h, pre, loss, archive, slots, group_log_probs = result
+            if group_log_probs is not None and consumers != 1:
+                loss = loss / consumers
             aux = aux + loss
-            fp, post, comb = mixes(h, 'ffn')
-            x = self.pre_hc(h.float(), ap).to(h.dtype)
-            out = self.moe(layer.ffn, norm(x, layer.ffn_norm), pos, counts)
-            h = self.post_hc(out, h, post, comb).to(out.dtype)
-            pre = fp
-            if tr is not None:
-                tr[layer.layer_id]['hidden'] = h.clone()
-        hidden = norm(self.pre_hc(h.float(), pre).to(h.dtype), self.weights.norm)
-        if query_rows is not None:
-            hidden = hidden[:, query_rows]
-        logits = self.project_logits(hidden)
-        if state is not None:
-            state.consumed += ids.shape[1]
-        return Result(logits, hidden, aux, state, counts, tr or {})
+            if guide_slots is not None and layer.indexer is not None:
+                guide_slots[i] = slots
+        return h, pre, aux
 
-class QueryOutput(nn.Module):
+    def _feedback_mask(self, pos, labels, feedback_start):
+        if feedback_start is None and labels is None:
+            raise ValueError("Parallel feedback needs unshifted labels or a feedback_start boundary")
+        if feedback_start is None:
+            mask = labels.ne(-100)
+        else:
+            start = torch.as_tensor(feedback_start, device=pos.source.device)
+            if start.dtype == torch.bool and start.shape == pos.source.shape:
+                mask = start
+            elif start.dtype == torch.long and start.shape in ((), (pos.source.shape[0],)):
+                mask = pos.source >= start.reshape(-1, 1)
+            else:
+                raise ValueError("feedback_start must be a physical start index per row or a token-aligned mask")
+        adjacent = ((pos.document[:, 1:] == pos.document[:, :-1]) & pos.valid[:, :-1])
+        return mask & pos.valid & F.pad(adjacent, (1, 0), value=False)
 
-    def __init__(self, source):
-        super().__init__()
-        for name in ('wq_a', 'q_norm', 'wq_b', 'wo_a', 'wo_b'):
-            setattr(self, name, copy.deepcopy(getattr(source, name)))
-        self.attn_sink = nn.Parameter(source.attn_sink.detach().clone())
-        for name in ('n_heads', 'head_dim', 'n_groups', 'o_lora_rank', 'layer_id'):
-            setattr(self, name, getattr(source, name))
-        self.register_buffer('freqs_cis', source.freqs_cis.clone(), persistent=False)
+    @staticmethod
+    def _changed_history(pos, feedback_mask):
+        # A masked-off row after an earlier answer can still read modified
+        # hidden states in its document, even if it follows a padding hole.
+        last_feedback = pos.source.masked_fill(~feedback_mask, -1).cummax(dim=-1).values
+        last_document = _take(pos.document, last_feedback)
+        return pos.valid & (last_feedback >= 0) & (last_document == pos.document)
 
-class Latent(QueryOutput):
+    def _feedback_norm(self, x):
+        x = x.float()
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.config.norm_eps)
 
-    def __init__(self, source_block, stage, config):
-        super().__init__(source_block.attn)
-        d = config['dim']
-        device = self.wq_a.weight.device
-        dtype = self.wq_a.weight.dtype
-        self.norm = copy.deepcopy(source_block.attn_norm) if stage == 0 else nn.RMSNorm(2 * d, eps=config['norm_eps'], device=device, dtype=dtype)
-        if stage:
-            self.wq_a = nn.Linear(2 * d, config['q_lora_rank'], bias=False, device=device, dtype=dtype)
-            # Initialize later-stage queries independently of constructor RNG order.
-            with torch.no_grad():
-                self.q_norm.weight.fill_(1)
-                for name, module in (('wq_a', self.wq_a), ('wq_b', self.wq_b)):
-                    seed = int.from_bytes(hashlib.sha256(f'gsm.latent.{stage}.{name}'.encode()).digest()[:8], 'little') % (2 ** 63 - 1)
-                    g = torch.Generator(device=device).manual_seed(seed)
-                    value = torch.randn(module.weight.shape, generator=g, device=device, dtype=torch.float32) * (0.02 / math.sqrt(2) if name == 'wq_a' else 0.02)
-                    module.weight.copy_(value)
-                self.norm.weight.fill_(1)
+    def _nll(self, hidden, targets):
+        # Python/PyTorch fallback for fused_chunked_ce.token_losses. Avoid
+        # projecting ignored rows or retaining full-sequence vocabulary logits.
+        live = targets.ne(-100)
+        features, gold = hidden[:, :-1][live], targets[live]
+        if not gold.numel():
+            return hidden.sum() * 0
+        total = hidden.new_zeros((), dtype=torch.float32)
 
-    def forward(self, ops, hidden, refinement, pos, window, bank, selection, request, trace=None):
-        ops.metadata.validate_selection(selection, bank, pos, request)
-        joint = hidden if refinement is None else torch.cat((hidden, refinement), -1)
-        x = norm(joint, self.norm).to(self.wq_a.weight.dtype)
-        _, q = ops.query(self, x, pos)
-        wi = ops.metadata.window_indices(pos, window, ops.config['window_size'])
-        out = ops.attend_banks(q, window, wi, self.attn_sink, bank, selection.slots)
-        update = ops.output(self, out, pos).float()
-        result = update if refinement is None else refinement + update
-        if trace is not None:
-            trace.update(hidden=hidden, prior_refinement=refinement, joint=joint, normalized=x, selection=selection, bank=bank, window=window, update=update, refinement=result)
-        return result
+        def loss_chunk(x, y):
+            return F.cross_entropy(self.lm_head(x.float()), y, reduction="sum")
 
-class SharedMemory(nn.Module):
+        for x, y in zip(features.split(self.config.ce_chunk_size), gold.split(self.config.ce_chunk_size), strict=True):
+            total = total + (checkpoint(loss_chunk, x, y, use_reentrant=False)
+                             if torch.is_grad_enabled() else loss_chunk(x, y))
+        return total / gold.numel()
 
-    def __init__(self, first_decoder):
-        super().__init__()
-        self.norm = copy.deepcopy(first_decoder.attn_norm)
-        # Move the already initialized ratio1 global projection into its new owner.
-        self.wkv = first_decoder.attn.compressor.wkv
-        self.kv_norm = first_decoder.attn.compressor.norm
+    def forward(self, input_ids, *, document_ids=None, position_ids=None, valid_mask=None,
+                text_mask=None, inputs_embeds=None, labels=None, feedback_start=None,
+                cache=None, use_cache=False, indexer_feedback=None, project_logits=None,
+                last_logits_only=False, compute_indexer_loss=None, last_hidden_only=False):
+        """Forward packed sequences, or prefill/decode a single mutable cache.
 
-def lift(memory, mult):
-    streams = memory.unsqueeze(2).expand(-1, -1, mult, -1)
-    pre = memory.new_zeros((*memory.shape[:2], mult), dtype=torch.float32)
-    pre[..., 0] = 1
-    return (streams, pre)
-
-def _build_gsm_class():
-    """Load the multimodal adapter after the text baseline is available."""
-    from .multimodal import MultimodalBaseline
-
-    class GSM(MultimodalBaseline):
-
-        def __init__(self, config, latent_layers=(7, 13, 19), memory_window=None, encoder_layers=20, **kwargs):
-            # Supported encoder and latent-stage schedules.
-            expected = {(40, 20): ((7, 13, 19), [2, 8, 14, 20]), (28, 14): ((5, 9, 13), [2, 6, 10, 14])}
-            schedule = expected.get((config['n_layers'], encoder_layers))
-            if schedule is None or tuple(latent_layers) != schedule[0]:
-                raise ValueError('Unsupported GSM encoder/latent topology')
-            if config['kv_source_layers'] != schedule[1]:
-                raise ValueError('KV owner schedule differs')
-            super().__init__(config, **kwargs)
-            self.encoder_layers = encoder_layers
-            self.latent_layers = tuple(latent_layers)
-            self.memory_window = config['window_size'] + config['index_topk'] if memory_window is None else memory_window
-            if self.memory_window != config['window_size'] + config['index_topk']:
-                raise ValueError('GSM window must equal W+K')
-            self.latent = nn.ModuleList((Latent(self.weights.layers[i], stage, config) for stage, i in enumerate(self.latent_layers)))
-            self.memory = SharedMemory(self.weights.layers[self.encoder_layers])
-            for block in self.weights.layers[self.encoder_layers:]:
-                block.attn = QueryOutput(block.attn)
-            self.architecture_revision = f"gsm_csa2_shared_topk_concat_{config['n_layers']}_v1"
-
-        def attention(self, a, x, pos, shared, state, request, trace):
-            if a.layer_id < self.encoder_layers:
-                # Capture only this layer's actual window/selection; no alternate lookup.
-                local = {}
-                out, loss = super().attention(a, x, pos, shared, state, request, local)
-                shared['window'] = local[a.layer_id]['window']
-                if trace is not None:
-                    trace.update(local)
-                return (out, loss)
-            memory = shared['memory']
-            _, q = self.query(a, x, pos)
-            wi = window_indices(pos, memory, self.memory_window)
-            out = self.attend_banks(q, memory, wi, a.attn_sink)
-            if trace is not None:
-                trace[a.layer_id] = {'memory': memory, 'memory_indices': wi, 'query': q, 'attention_out': out}
-            return (self.output(a, out, pos), x.new_zeros((), dtype=torch.float32))
-
-        def block(self, layer, h, pre, pos, shared, state, request, counts, trace):
-            dtype = layer.attn.wq_a.weight.dtype
-
-            def mixes(hidden, kind):
-                z = hidden.flatten(2).float()
-                mix = F.linear(z, getattr(layer, 'hc_' + kind + '_fn')) * torch.rsqrt(z.square().mean(-1, keepdim=True) + layer.norm_eps)
-                fn = self.split_hc
-                return fn(mix, getattr(layer, 'hc_' + kind + '_scale'), getattr(layer, 'hc_' + kind + '_base'), layer.hc_mult, layer.hc_sinkhorn_iters, layer.hc_eps)
-            ap, post, comb = mixes(h, 'attn')
-            x = self.pre_hc(h.float(), pre).to(dtype)
-            out, aux = self.attention(layer.attn, norm(x, layer.attn_norm), pos, shared, state, request, trace)
-            h = self.post_hc(out, h, post, comb).to(h.dtype)
-            fp, post, comb = mixes(h, 'ffn')
-            x = self.pre_hc(h.float(), ap).to(dtype)
-            out = self.moe(layer.ffn, norm(x, layer.ffn_norm), pos, counts)
-            h = self.post_hc(out, h, post, comb).to(h.dtype)
-            if trace is not None:
-                trace[layer.layer_id]['hidden'] = h.clone()
-            return (h, fp, aux)
-
-        def _forward(self, ids, positions=None, state=None, keep_state=False, query_rows=None, trace=False, inputs_embeds=None):
-            if self.training and (state is not None or keep_state or query_rows is not None):
-                raise ValueError('Training covers every legal target without persistent state')
-            pos = text_positions(ids, 0 if state is None else state.consumed) if positions is None else positions
-            state = state.fork() if state is not None else RequestState('default') if keep_state else None
-            request = 'training' if state is None else state.identity
-            embedded = F.embedding(ids, self.weights.embed.weight) if inputs_embeds is None else inputs_embeds
-            if embedded.shape != (*ids.shape, self.config['dim']):
-                raise ValueError('Embedding shape mismatch')
-            h, pre = lift(embedded, self.config['hc_mult'])
-            shared = {}
-            refinement = None
-            counts = {}
-            tr = {'latent': []} if trace else None
-            aux = h.new_zeros((), dtype=torch.float32)
-            for layer in self.weights.layers[:self.encoder_layers]:
-                h, pre, loss = self.block(layer, h, pre, pos, shared, state, request, counts, tr)
-                aux = aux + loss
-                if layer.layer_id in self.latent_layers:
-                    stage = self.latent_layers.index(layer.layer_id)
-                    record = {} if trace else None
-                    # Explicit branch boundaries make the BF16 backward reduction
-                    # independent of whether the latent branch runs on another GPU.
-                    # Both branches first accumulate their own contributions; their
-                    # two final gradients then meet at the original activation.
-                    main_h, latent_h = (h.clone(), h.clone())
-                    main_pre, latent_pre = (pre.clone(), pre.clone())
-                    hidden = self.pre_hc(latent_h.float(), latent_pre)
-                    refinement = self.latent[stage](self, hidden, refinement, pos, shared['window'], shared['bank'], shared['selection'], request, record)
-                    h, pre = (main_h, main_pre)
-                    if trace:
-                        tr['latent'].append(record)
-            memory_h = self.pre_hc(h.float(), pre) + refinement
-            x = norm(memory_h, self.memory.norm).to(self.memory.wkv.weight.dtype)
-            value = norm(linear(x, self.memory.wkv), self.memory.kv_norm)
-            value = quantize_cache(rotate(value, self.frequencies(self.weights.layers[self.encoder_layers].attn, pos)), 'main', self.quantized_cache)
-            bank = Bank(value, pos, pos.source, self.encoder_layers, 0 if state is None else state.generation)
-            if state is not None:
-                if ids.shape[0] != 1:
-                    raise ValueError('Persistent memory belongs to a single request')
-                if state.memory is not None:
-                    bank = state.memory.cat(bank)
-                tail = bank.select(slice(-self.memory_window, None))
-                state.memory = Bank(tail.value.clone(), Positions(*(v.clone() for v in (tail.positions.source, tail.positions.rope, tail.positions.document, tail.positions.valid))), tail.complete.clone(), self.encoder_layers, tail.generation)
-            selected = memory_h
-            qm = pos
-            if query_rows is not None:
-                rows = torch.as_tensor(query_rows, device=ids.device, dtype=torch.long)
-                if rows.ndim != 1 or not rows.numel() or bool(((rows < 0) | (rows >= ids.shape[1])).any()):
-                    raise ValueError('Invalid Decoder query rows')
-                selected = memory_h[:, rows]
-                qm = pos.select(rows)
-            h, pre = lift(selected, self.config['hc_mult'])
-            if trace:
-                tr.update(memory_h=memory_h, memory=bank, decoder_initial_fold=self.pre_hc(h, pre))
-            shared = {'memory': bank}
-            for layer in self.weights.layers[self.encoder_layers:]:
-                h, pre, _ = self.block(layer, h, pre, qm, shared, None, request, counts, tr)
-            hidden = norm(self.pre_hc(h.float(), pre).to(self.weights.head.weight.dtype), self.weights.norm)
-            logits = self.project_logits(hidden)
-            if state is not None:
-                state.consumed += ids.shape[1]
-            return Result(logits, hidden, aux, state, counts, tr or {})
-    GSM.__qualname__ = 'GSM'
-    return GSM
-
-def __getattr__(name):
-    """Expose GSM on demand without eagerly importing the multimodal adapter."""
-    if name == 'GSM':
-        model_class = _build_gsm_class()
-        globals()[name] = model_class
-        return model_class
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-
-def __dir__():
-    return sorted(set(globals()) | {'GSM'})
-__all__ = ['TextBaseline', 'GSM', 'QueryOutput', 'Latent', 'SharedMemory', 'Result']
+        Labels are unshifted with -100 on ignored tokens. Feedback starts when
+        the first response token is consumed. Its prediction uses the prompt
+        alone. Token t reads only the valid same-document predecessor t-1.
+        A boolean feedback_start mask also supports packed response spans.
+        Distinct documents in a packed row use distinct document_ids.
+        position_ids are 1D or THW; physical token order controls visibility.
+        With labels, full logits are omitted by default and CE is chunked.
+        Evaluation skips Indexer KL unless compute_indexer_loss is enabled.
+        Training reads a no-feedback guide pass. Cache calls use one full
+        prompt followed by single-token calls with the actual preceding state.
+        last_hidden_only avoids folding the entire prefill residual at the
+        end of a cached call when only the final token's state is requested.
+        """
+        cfg = self.config
+        ids = input_ids
+        if project_logits is None:
+            project_logits = labels is None
+        if ids.ndim != 2 or not ids.numel() or ids.dtype != torch.long or ids.device != self.embedding.weight.device:
+            raise ValueError("input_ids must be nonempty [B, S] long IDs on the model device")
+        active_feedback = cfg.indexer_feedback if indexer_feedback is None else indexer_feedback
+        if type(active_feedback) is not bool or (active_feedback and not cfg.indexer_feedback):
+            raise ValueError("Enable feedback modules in GSMConfig before selecting the feedback path")
+        if last_hidden_only and not ((use_cache or cache is not None) and last_logits_only):
+            raise ValueError("last_hidden_only requires a cache call with last_logits_only=True")
+        if cache is not None or use_cache:
+            if self.training or torch.is_grad_enabled() or ids.shape[0] != 1 or labels is not None or feedback_start is not None:
+                raise ValueError("A cache requires eval/no_grad, one request and no training labels or boundary")
+            if cache is None:
+                cache = GSMCache(
+                    id(self), active_feedback,
+                    encoder_windows={i: _CacheBank(cfg.window_size) for i in range(cfg.encoder_layers)},
+                    decoder_window=_CacheBank(cfg.memory_window),
+                    inference_mode=torch.is_inference_mode_enabled(),
+                )
+            elif (not cache.usable or cache.model_identity != id(self)
+                  or cache.indexer_feedback != active_feedback or ids.shape[1] != 1):
+                raise ValueError("Use an intact cache from this model and the same feedback mode, one token at a time")
+            elif cache.inference_mode and not torch.is_inference_mode_enabled():
+                raise ValueError("Step an inference-mode cache inside torch.inference_mode()")
+        offset = 0 if cache is None else cache.length
+        if offset + ids.shape[1] > cfg.max_seq_len:
+            raise ValueError("Sequence exceeds max_seq_len")
+        pos = self._positions(ids, document_ids, position_ids, valid_mask, cache)
+        if labels is not None and (labels.shape != ids.shape or labels.dtype != torch.long or labels.device != ids.device):
+            raise ValueError("Labels must be [B, S] long on the same device as input_ids")
+        compact_engram = text_mask is not None and not offset
+        if text_mask is None:
+            text_mask = torch.ones_like(ids, dtype=torch.bool)
+        if text_mask.shape != ids.shape or text_mask.dtype != torch.bool or text_mask.device != ids.device:
+            raise ValueError("text_mask must be an aligned boolean mask")
+        emb = self.embedding(ids) if inputs_embeds is None else inputs_embeds
+        if emb.shape != (*ids.shape, cfg.dim) or emb.device != ids.device:
+            raise ValueError("inputs_embeds must be [B, S, dim] on the input device")
+        if cache is not None:
+            cache.usable = False
+        shape = offset + ids.shape[1]
+        geometry = (_phase(pos.rope, self.base_freq), _phase(pos.rope, self.compress_freq),
+                    _window_indices(pos, cfg.window_size, offset, shape),
+                    _window_indices(pos, cfg.memory_window, offset, shape))
+        layout = _complete_groups(pos, cfg.compress_ratio) if cfg.encoder_kv_layers and not offset else None
+        hashes = None
+        text = pos.valid & text_mask
+        if self.engram is not None:
+            tail = None if cache is None else cache.engram_tail
+            hashes, text, tail = self.engram.hash(ids, pos, text_mask, tail)
+            if cache is not None:
+                cache.engram_tail = tail
+        engram_rows = text.flatten().nonzero().flatten() if compact_engram and hashes is not None else None
+        ctx = pos, geometry, layout, hashes, text, engram_rows
+        h, pre = _lift(emb.to(cfg.storage_dtype), cfg.hc_mult)
+        calculate_aux = self.training if compute_indexer_loss is None else compute_indexer_loss
+        moe_histograms = self._moe_histograms if self.training and torch.is_grad_enabled() else None
+        if cache is not None or not active_feedback or not cfg.encoder_kv_layers:
+            guide = self._feedback_norm(cache.previous_hidden) if active_feedback and offset else None
+            h, pre, indexer = self._run(h, pre, ctx, 0, cfg.total_layers, cache=cache,
+                                        feedback=guide, calculate_aux=calculate_aux, moe_histograms=moe_histograms)
+        else:
+            mask = self._feedback_mask(pos, labels, feedback_start)
+            response_rows = mask.flatten().nonzero().flatten()
+            if response_rows.numel():
+                changed = self._changed_history(pos, mask)
+                stem = cfg.encoder_kv_layers[0]
+                h, pre, _ = self._run(h, pre, ctx, 0, stem, moe_histograms=moe_histograms)
+                guide_slots = {}
+                with nullcontext() if cfg.indexer_feedback_backprop else torch.no_grad():
+                    g, mix, _ = self._run(h, pre, ctx, stem, cfg.total_layers, guide_slots=guide_slots)
+                    prior = response_rows - 1
+                    prev = _fold(g.flatten(0, 1).index_select(0, prior), mix.flatten(0, 1).index_select(0, prior))
+                    guide = _FeedbackRows(response_rows, self._feedback_norm(prev))
+                h, pre, indexer = self._run(h, pre, ctx, stem, cfg.total_layers,
+                                            feedback=guide, feedback_mask=changed, reuse=guide_slots,
+                                            calculate_aux=calculate_aux,
+                                            moe_histograms=moe_histograms)
+            else:
+                h, pre, indexer = self._run(h, pre, ctx, 0, cfg.total_layers, calculate_aux=calculate_aux,
+                                            moe_histograms=moe_histograms)
+        hidden = _fold(h[:, -1:], pre[:, -1:]) if last_hidden_only else _fold(h, pre)
+        loss = nll = logits = None
+        aux = indexer / pos.valid.sum().clamp_min(1)
+        normalized = None
+        if labels is not None or project_logits:
+            active_hidden = hidden[:, -1:] if labels is None and last_logits_only else hidden
+            normalized = _norm(active_hidden.to(self.lm_head.weight.dtype), self.final_norm)
+        if labels is not None:
+            eligible = pos.valid[:, :-1] & pos.valid[:, 1:] & (pos.document[:, :-1] == pos.document[:, 1:])
+            nll = self._nll(normalized, labels[:, 1:].masked_fill(~eligible, -100))
+            loss = nll + cfg.indexer_loss_weight * aux
+        if project_logits:
+            features = normalized[:, -1:] if last_logits_only else normalized
+            logits = self.lm_head(features.float())
+        if cache is not None:
+            cache.length = shape
+            cache.last_rope = pos.rope[:, -1:].clone()
+            cache.last_document = pos.document[:, -1:].clone()
+            if active_feedback and cfg.indexer_feedback_source == "last_block_output":
+                cache.previous_hidden = hidden[:, -1:].clone()
+            cache.usable = True
+        return GSMOutput(logits, hidden, aux, loss, nll, cache)
